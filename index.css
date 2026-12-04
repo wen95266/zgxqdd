@@ -1,0 +1,63 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Noto Serif SC", "STSong", "Songti SC", SimSun, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-cinnabar: #B93829;
+  --color-cinnabar-light: #D34533;
+  --color-cinnabar-dark: #8E2417;
+
+  --color-ink: #1E2125;
+  --color-ink-light: #32373E;
+  --color-ink-deep: #121417;
+
+  --color-board-bg: #EFE2CC;
+  --color-board-line: #4A3425;
+  --color-board-border: #3D281C;
+  --color-board-dark: #2E1D13;
+}
+
+@layer base {
+  body {
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    background-color: #F4F1EA;
+    color: #2D2721;
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible {
+    outline: 2px solid #B93829;
+    outline-offset: 2px;
+  }
+}
+
+.serene-bg {
+  background-color: #F4F1EA;
+  background-image:
+    radial-gradient(at 100% 0%, rgba(225, 214, 195, 0.38) 0px, transparent 52%),
+    radial-gradient(at 0% 100%, rgba(215, 202, 180, 0.32) 0px, transparent 52%);
+}
+
+.board-wood {
+  background-color: #EFE2CC;
+  background-image:
+    linear-gradient(90deg, rgba(74, 52, 37, 0.025) 1px, transparent 1px),
+    linear-gradient(rgba(74, 52, 37, 0.025) 1px, transparent 1px),
+    radial-gradient(circle at 50% 45%, rgba(255, 250, 240, 0.35), rgba(218, 198, 166, 0.25));
+  background-size: 24px 24px, 24px 24px, 100% 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

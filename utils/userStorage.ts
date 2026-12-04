@@ -2,15 +2,21 @@ import { User } from '../types';
 
 const STORAGE_KEY = 'gemini_xiangqi_user_v1';
 
-export const getTodayDateString = (): string => {
-  const d = new Date();
+export const formatLocalDateString = (d: Date = new Date()): string => {
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 };
 
-export const loadLocalUser = (telegram_id: string = 'dev_user_123', defaultName: string = '弈林高手'): User => {
+export const getTodayDateString = (): string => formatLocalDateString(new Date());
+
+export const timestampToDateString = (ts?: number | null): string => {
+  if (!ts || ts <= 0) return '';
+  return formatLocalDateString(new Date(ts));
+};
+
+export const loadLocalUser = (telegram_id: string = 'dev_user_123', defaultName: string = '棋坛行者'): User => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -36,7 +42,7 @@ export const loadLocalUser = (telegram_id: string = 'dev_user_123', defaultName:
     id: 1,
     telegram_id,
     username: defaultName,
-    points: 1500,
+    points: 300,
     wins: 0,
     losses: 0,
     draws: 0,

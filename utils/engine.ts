@@ -1,5 +1,5 @@
 import { BoardState, Color, Move, Piece, PieceType, Position, ROWS, COLS } from '../types';
-import { getValidMoves, willBeChecked, PIECE_VALUES, isKingInDanger, isSquareAttacked } from './gameLogic';
+import { getValidMoves, willBeChecked, PIECE_VALUES, isKingInDanger, isSquareAttacked, boardToFen } from './gameLogic';
 import { PIECE_CHARS } from '../constants';
 import { getBookMove, getBookSuggestions } from './openingBook';
 
@@ -983,7 +983,12 @@ export const getTopMoves = (board: BoardState, turn: Color, limit: number = 3): 
 };
 
 // ================= API: PVE 最佳着法 (特级大师迭代加深与动态抱负窗口搜索) =================
-export const searchBestMove = (board: BoardState, turn: Color, difficulty: AIDifficulty = 'master'): Move | null => {
+export const searchBestMove = (
+    board: BoardState,
+    turn: Color,
+    difficulty: AIDifficulty = 'master',
+    recentFens: string[] = []
+): Move | null => {
     // 1. 查阅大师开局库 (菜鸟模式小概率查，中高难度必查)
     if (difficulty !== 'beginner' || Math.random() < 0.4) {
         const bookMove = getBookMove(board, turn);
@@ -1010,6 +1015,12 @@ export const searchBestMove = (board: BoardState, turn: Color, difficulty: AIDif
     if (difficulty === 'beginner' && rootMoves.length > 2 && Math.random() < 0.35) {
         const randomIdx = Math.floor(Math.random() * Math.min(3, rootMoves.length));
         return rootMoves[randomIdx].move;
+    }
+
+    // 统计历史局面出现频次，用于避免无意义的重复长打
+    const fenCounts = new Map<string, number>();
+    for (const f of recentFens) {
+        fenCounts.set(f, (fenCounts.get(f) || 0) + 1);
     }
 
     // 迭代加深搜索 (Iterative Deepening Search with Time Budget)
@@ -1039,6 +1050,8 @@ export const searchBestMove = (board: BoardState, turn: Color, difficulty: AIDif
         let retryCount = 0;
 
         while (!searchSuccess && retryCount < 2) {
+            const initialAlpha = alpha;
+            const initialBeta = beta;
             currentBestScore = -INFINITY;
             currentBestMove = null;
 
@@ -1069,6 +1082,15 @@ export const searchBestMove = (board: BoardState, turn: Color, difficulty: AIDif
                     }
                 }
 
+                // 重复局面回避惩罚：若局面占优或均势，避免陷入重复循环
+                if (fenCounts.size > 0 && val > -80 && val < MATE_SCORE - 500) {
+                    const nextFen = boardToFen(tempBoard, nextTurn);
+                    const count = fenCounts.get(nextFen) || 0;
+                    if (count >= 1) {
+                        val -= count * 120;
+                    }
+                }
+
                 tempBoard[move.from.y][move.from.x] = fromP;
                 tempBoard[move.to.y][move.to.x] = toP;
 
@@ -1079,13 +1101,13 @@ export const searchBestMove = (board: BoardState, turn: Color, difficulty: AIDif
                 if (val > alpha) alpha = val;
             }
 
-            // 检查抱负窗口是否失败
-            if (currentBestScore <= alpha && alpha !== -INFINITY) {
-                // Fail-low: 估值暴跌，放大向下窗口重搜
+            // 检查抱负窗口是否失败 (对比初始窗口上下界)
+            if (currentBestScore <= initialAlpha && initialAlpha !== -INFINITY) {
                 alpha = -INFINITY;
+                beta = initialBeta;
                 retryCount++;
-            } else if (currentBestScore >= beta && beta !== INFINITY) {
-                // Fail-high: 估值暴涨，放大向上窗口重搜
+            } else if (currentBestScore >= initialBeta && initialBeta !== INFINITY) {
+                alpha = initialAlpha;
                 beta = INFINITY;
                 retryCount++;
             } else {

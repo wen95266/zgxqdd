@@ -1,21 +1,29 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Game } from './components/Game';
 import { Lobby } from './components/Lobby';
-import { User } from './types';
-import { loadLocalUser, saveLocalUser } from './utils/userStorage';
+import { Color, User } from './types';
+import { AIDifficulty } from './utils/engine';
+import { loadLocalUser, saveLocalUser, timestampToDateString } from './utils/userStorage';
 
 type ViewState = 'lobby' | 'pve' | 'pvp';
+
+export interface PveStartConfig {
+  difficulty: AIDifficulty;
+  playerColor: Color;
+}
 
 const App: React.FC = () => {
   const [view, setView] = useState<ViewState>('lobby');
   const [initialGameId, setInitialGameId] = useState<string | null>(null);
+  const [pveConfig, setPveConfig] = useState<PveStartConfig>({
+    difficulty: 'grandmaster',
+    playerColor: Color.RED
+  });
   const [user, setUser] = useState<User>(() => loadLocalUser());
-  const [isLoadingUser, setIsLoadingUser] = useState<boolean>(true);
 
   // @ts-ignore
   const WebApp = window.Telegram?.WebApp;
 
-  // Initialize and refresh user profile
   const fetchUser = useCallback(async () => {
     try {
       WebApp?.ready?.();
@@ -25,28 +33,33 @@ const App: React.FC = () => {
       const telegram_id = tgUser?.id?.toString() || "dev_user_123";
       const username = tgUser?.username || tgUser?.first_name || "棋坛行者";
 
-      // Load cached first to avoid UI jumps
       const localCached = loadLocalUser(telegram_id, username);
       setUser(localCached);
 
-      const res = await fetch(`/api/user?telegram_id=${telegram_id}&username=${encodeURIComponent(username)}`);
+      const res = await fetch(`/api/user?telegram_id=${encodeURIComponent(telegram_id)}&username=${encodeURIComponent(username)}`);
       if (res.ok) {
         const data = await res.json();
         if (data && typeof data.points === 'number') {
+          const serverSigninDate = timestampToDateString(data.last_signin);
           const merged: User = {
             ...localCached,
             id: data.id || localCached.id,
+            telegram_id: data.telegram_id || localCached.telegram_id,
             points: data.points,
             username: data.username || localCached.username,
+            wins: typeof data.wins === 'number' ? data.wins : (localCached.wins ?? 0),
+            losses: typeof data.losses === 'number' ? data.losses : (localCached.losses ?? 0),
+            draws: typeof data.draws === 'number' ? data.draws : (localCached.draws ?? 0),
+            streak: typeof data.streak === 'number' ? data.streak : (localCached.streak ?? 0),
+            maxStreak: typeof data.max_streak === 'number' ? data.max_streak : (localCached.maxStreak ?? 0),
+            lastSigninDate: serverSigninDate || localCached.lastSigninDate || ''
           };
           setUser(merged);
           saveLocalUser(merged);
         }
       }
-    } catch (e) {
+    } catch {
       // Offline fallback: continue using local storage
-    } finally {
-      setIsLoadingUser(false);
     }
   }, [WebApp]);
 
@@ -58,10 +71,7 @@ const App: React.FC = () => {
   useEffect(() => {
     fetchUser();
 
-    // Check deep link for PVP game invite
-    // 1. Telegram WebApp start_param
     const startParam = WebApp?.initDataUnsafe?.start_param;
-    // 2. URL search params fallback
     const urlParams = new URLSearchParams(window.location.search);
     const queryParam = urlParams.get('startapp') || urlParams.get('tgWebAppStartParam');
     const targetParam = startParam || queryParam;
@@ -73,10 +83,11 @@ const App: React.FC = () => {
     }
   }, [fetchUser, WebApp]);
 
-  const handleStartGame = (mode: 'pve' | 'pvp', invitedId?: string) => {
-    if (invitedId) {
-      setInitialGameId(invitedId);
+  const handleStartGame = (mode: 'pve' | 'pvp', invitedId?: string, config?: PveStartConfig) => {
+    if (config) {
+      setPveConfig(config);
     }
+    setInitialGameId(invitedId || null);
     setView(mode);
   };
 
@@ -110,18 +121,20 @@ const App: React.FC = () => {
   return (
     <div className="w-full min-h-screen serene-bg text-[#2D2721] flex flex-col items-center">
       {view === 'lobby' && (
-        <Lobby 
-          onStartGame={handleStartGame} 
+        <Lobby
+          onStartGame={handleStartGame}
           user={user}
           onRefreshUser={fetchUser}
           onUpdateUser={handleUpdateUser}
         />
       )}
       {(view === 'pve' || view === 'pvp') && (
-        <Game 
-          mode={view} 
+        <Game
+          mode={view}
           onBack={handleBackToLobby}
           invitedGameId={initialGameId}
+          initialDifficulty={pveConfig.difficulty}
+          initialPlayerColor={pveConfig.playerColor}
           user={user}
           onUpdateUser={handleUpdateUser}
         />

@@ -1,29 +1,42 @@
 import React, { useEffect, useState } from 'react';
-import { User } from '../types';
+import { Color, User } from '../types';
 import { DEFAULT_TELEGRAM_GROUP_URL, DEFAULT_TELEGRAM_BOT_APP_URL } from '../constants';
 import { calculatePlayerLevel } from '../utils/gameLogic';
-import { getTodayDateString, performLocalSignIn, deductLocalPoints } from '../utils/userStorage';
+import { AIDifficulty } from '../utils/engine';
+import { getTodayDateString, performLocalSignIn, deductLocalPoints, timestampToDateString } from '../utils/userStorage';
 import { soundManager } from '../utils/sound';
 import { PaymentModal } from './PaymentModal';
 import { PvPSetupModal } from './PvPSetupModal';
 import { RulesModal } from './RulesModal';
-import { 
-  Bot, Swords, Coins, Sparkles, BookOpen, 
-  Users, Gift, Flame, CheckCircle2, ChevronRight, Award
+import { ToastBanner, ToastState } from './FeedbackModal';
+import { PveStartConfig } from '../App';
+import {
+  Bot, Swords, Coins, Sparkles, BookOpen,
+  Users, Gift, CheckCircle2, ChevronRight
 } from 'lucide-react';
 
 interface Props {
-  onStartGame: (mode: 'pve' | 'pvp', invitedId?: string) => void;
+  onStartGame: (mode: 'pve' | 'pvp', invitedId?: string, config?: PveStartConfig) => void;
   user: User | null;
   onRefreshUser: () => void;
   onUpdateUser?: (u: User) => void;
 }
+
+const DIFFICULTY_OPTIONS: { id: AIDifficulty; label: string; reward: number }[] = [
+  { id: 'beginner', label: '新手', reward: 20 },
+  { id: 'intermediate', label: '高手', reward: 30 },
+  { id: 'master', label: '大师', reward: 50 },
+  { id: 'grandmaster', label: '特大', reward: 80 }
+];
 
 export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpdateUser }) => {
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [showPvPModal, setShowPvPModal] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
+  const [selectedDifficulty, setSelectedDifficulty] = useState<AIDifficulty>('grandmaster');
+  const [selectedSide, setSelectedSide] = useState<Color>(Color.RED);
+  const [toast, setToast] = useState<ToastState | null>(null);
 
   const [config, setConfig] = useState({
     groupUrl: DEFAULT_TELEGRAM_GROUP_URL,
@@ -33,12 +46,11 @@ export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpd
   // @ts-ignore
   const WebApp = window.Telegram?.WebApp;
 
-  const safeAlert = (msg: string) => {
-    if (WebApp?.showAlert) {
-      WebApp.showAlert(msg);
-    } else {
-      alert(msg);
-    }
+  const notify = (message: string, tone: ToastState['tone'] = 'info') => {
+    setToast({ message, tone });
+    setTimeout(() => {
+      setToast(prev => (prev?.message === message ? null : prev));
+    }, 3200);
   };
 
   useEffect(() => {
@@ -61,7 +73,7 @@ export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpd
   const handleSignIn = async () => {
     if (!user || isSigningIn) return;
     if (isAlreadySignedInToday) {
-      safeAlert("今日已领取过俸禄，明日再来吧！");
+      notify("今日已领取过俸禄，明日再来吧。", 'info');
       return;
     }
 
@@ -77,49 +89,75 @@ export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpd
       const data = await res.json();
       if (data && data.success) {
         soundManager.playCoin();
-        safeAlert(`🎉 ${data.message || '签到成功，获得 100 积分奖励！'}`);
+        if (onUpdateUser) {
+          onUpdateUser({
+            ...user,
+            points: typeof data.points === 'number' ? data.points : user.points + 100,
+            lastSigninDate: timestampToDateString(data.last_signin) || todayStr
+          });
+        }
+        notify(data.message || '签到成功！获得 100 积分奖励', 'success');
         onRefreshUser();
         return;
+      } else if (data && data.message && data.message.includes('已经签到')) {
+        if (onUpdateUser) {
+          onUpdateUser({ ...user, lastSigninDate: todayStr });
+        }
+        notify(data.message, 'info');
+        return;
       }
-    } catch (_) {}
+    } catch {
+      // Fallback to local sign-in below
+    } finally {
+      setIsSigningIn(false);
+    }
 
-    // Resilient offline fallback
     const result = performLocalSignIn(user);
     if (result.success) {
       soundManager.playCoin();
-      safeAlert(`🎉 ${result.message}`);
+      notify(result.message, 'success');
       if (onUpdateUser) onUpdateUser(result.user);
       else onRefreshUser();
     } else {
-      safeAlert(result.message);
+      notify(result.message, 'info');
     }
-    setIsSigningIn(false);
   };
 
   const handleStartPve = async () => {
     soundManager.playClick();
+    const launchConfig: PveStartConfig = {
+      difficulty: selectedDifficulty,
+      playerColor: selectedSide
+    };
+
     if (!user) {
-      onStartGame('pve');
+      onStartGame('pve', undefined, launchConfig);
       return;
     }
 
     if (user.points < 10) {
-      safeAlert("积分不足 (人机对弈需 10 积分)，请先每日签到或充值星星。");
+      notify("积分不足（人机对弈需 10 积分），请先领取每日俸禄或充值。", 'warning');
       return;
     }
 
     try {
-      fetch('/api/deduct_points', {
+      const res = await fetch('/api/deduct_points', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ telegram_id: user.telegram_id, amount: 10 })
-      }).catch(() => {});
-    } catch (_) {}
+      });
+      if (!res.ok && res.status === 403) {
+        notify("账户积分不足，请先签到或充值。", 'warning');
+        return;
+      }
+    } catch {
+      // Continue with local deduction when offline
+    }
 
     const updated = deductLocalPoints(user, 10);
     if (onUpdateUser) onUpdateUser(updated);
 
-    onStartGame('pve');
+    onStartGame('pve', undefined, launchConfig);
   };
 
   const points = user?.points ?? 0;
@@ -141,200 +179,250 @@ export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpd
     return '棋坛新秀';
   };
 
+  const selectedReward = DIFFICULTY_OPTIONS.find(d => d.id === selectedDifficulty)?.reward ?? 50;
+
   return (
-    <div className="w-full max-w-md mx-auto px-4 py-5 flex flex-col items-center select-none">
-      {/* Grand Atmospheric Header */}
-      <header className="w-full flex items-center justify-between pb-4 mb-4 border-b border-[#3D281C]/15">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#B93829] to-[#8E2417] border-2 border-amber-300/80 flex items-center justify-center text-amber-100 font-serif font-black text-xl shadow-md">
+    <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 flex flex-col select-none">
+      <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
+
+      {/* Top Bar: Clean 3-Zone Contract */}
+      <header className="w-full flex items-center justify-between gap-4 pb-4 mb-6 border-b border-[#3D281C]/15">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#B93829] to-[#8E2417] border border-amber-300/70 flex items-center justify-center text-amber-100 font-serif font-black text-xl shadow-xs shrink-0">
             帥
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-black font-serif text-[#2B231C] tracking-wide">楚河汉界</h1>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#2B231C]/10 text-[#503723] font-bold font-sans">
-                国风弈境
-              </span>
-            </div>
-            <p className="text-[11px] text-[#6B5848] font-serif tracking-wider">
-              中国象棋 · 智弈乾坤 · 棋道至臻
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-black font-serif text-[#2B231C] tracking-wide truncate">
+              楚河汉界
+            </h1>
+            <p className="text-xs text-[#6B5848] tracking-wide truncate">
+              中国象棋 · 智弈乾坤 · 国风弈境
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
+            type="button"
             onClick={() => { soundManager.playClick(); setShowRulesModal(true); }}
-            className="p-2.5 bg-white/80 hover:bg-white text-[#503723] rounded-xl border border-[#D5C7B4] shadow-xs hover:shadow transition flex items-center gap-1 text-xs font-bold"
-            title="查看棋规"
+            className="px-3.5 py-2 bg-white hover:bg-[#FDF9F2] text-[#503723] rounded-xl border border-[#D5C7B4] shadow-xs transition flex items-center gap-1.5 text-xs font-bold whitespace-nowrap cursor-pointer"
           >
             <BookOpen className="w-4 h-4 text-[#B93829]" />
-            <span className="hidden sm:inline">棋规</span>
+            <span>棋规指南</span>
           </button>
         </div>
       </header>
 
-      {/* User Profile & Rank Card */}
-      <div className="w-full bg-gradient-to-br from-[#FCFAF6] to-[#F5EFE4] border border-[#DCD1C0] rounded-3xl p-4 sm:p-5 shadow-sm mb-4 relative overflow-hidden">
-        {/* Subtle decorative background watermark */}
-        <div className="absolute -right-3 -bottom-4 text-[#3D281C]/5 font-serif font-black text-8xl pointer-events-none select-none">
-          弈
-        </div>
-
-        <div className="flex justify-between items-start relative z-10">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-black text-lg text-[#2B231C]">
+      {/* Main Content: Single Column on Mobile, Balanced 2-Column on Desktop */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
+        {/* Left Column: Player Profile & Combat Stats */}
+        <section className="md:col-span-5 bg-[#FCFAF6] border border-[#DCD1C0] rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <h2 className="font-black text-lg text-[#2B231C] truncate">
                 {user?.username || '执红棋士'}
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-gradient-to-r from-[#B93829] to-[#9B2B1E] text-amber-100 text-[11px] font-bold tracking-wide shadow-xs flex items-center gap-1">
-                <Award className="w-3 h-3 text-amber-200" />
-                Lv.{level} {getRankTitle(level)}
-              </span>
-            </div>
-            
-            <div className="flex items-center gap-1.5 text-xs text-[#5C493A]">
-              <Coins className="w-4 h-4 text-amber-600" />
-              <span>可用积分:</span>
-              <span className="text-[#B93829] font-black text-base font-mono">
-                {points.toLocaleString()}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-2 items-end relative z-10">
-            <button
-              onClick={() => { soundManager.playClick(); setShowPaymentModal(true); }}
-              className="px-3.5 py-1.5 bg-gradient-to-r from-[#B93829] to-[#A0281A] hover:brightness-110 active:scale-95 text-amber-100 font-bold rounded-xl text-xs shadow-xs transition flex items-center gap-1.5 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-amber-200" />
-              <span>充值 Stars</span>
-            </button>
-
-            <button
-              onClick={handleSignIn}
-              disabled={isSigningIn || isAlreadySignedInToday}
-              className={`px-3 py-1.5 font-bold rounded-xl text-xs border transition flex items-center gap-1.5 ${
-                isAlreadySignedInToday
-                  ? 'bg-stone-200/90 text-stone-600 border-stone-300 opacity-80 cursor-default'
-                  : 'bg-white hover:bg-[#FDF9F2] text-[#5C493A] border-[#D5C7B4] shadow-xs active:scale-95 cursor-pointer'
-              }`}
-            >
-              {isAlreadySignedInToday ? (
-                <>
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>今日已领俸禄</span>
-                </>
-              ) : (
-                <>
-                  <Gift className="w-3.5 h-3.5 text-amber-600" />
-                  <span>{isSigningIn ? '领取中...' : '每日俸禄 +100'}</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Combat Stats Grid */}
-        <div className="mt-4 pt-3 border-t border-[#3D281C]/10 grid grid-cols-4 gap-2 text-center text-xs relative z-10">
-          <div className="bg-white/80 py-2 px-1 rounded-2xl border border-[#E2D8C9]/80 shadow-2xs">
-            <span className="text-[10px] text-[#7A6755] block mb-0.5">总局数</span>
-            <strong className="font-mono font-bold text-sm text-[#2B231C]">{totalMatches}</strong>
-          </div>
-          <div className="bg-white/80 py-2 px-1 rounded-2xl border border-[#E2D8C9]/80 shadow-2xs">
-            <span className="text-[10px] text-[#7A6755] block mb-0.5">胜率</span>
-            <strong className="font-mono font-bold text-sm text-[#B93829]">{winRate}%</strong>
-          </div>
-          <div className="bg-white/80 py-2 px-1 rounded-2xl border border-[#E2D8C9]/80 shadow-2xs">
-            <span className="text-[10px] text-[#7A6755] block mb-0.5">胜/平/负</span>
-            <span className="font-mono text-xs font-bold text-[#2B231C]">{wins}/{draws}/{losses}</span>
-          </div>
-          <div className="bg-white/80 py-2 px-1 rounded-2xl border border-[#E2D8C9]/80 shadow-2xs">
-            <span className="text-[10px] text-[#7A6755] block mb-0.5 flex items-center justify-center gap-0.5">
-              <Flame className="w-3 h-3 text-amber-600 inline" /> 连胜
-            </span>
-            <strong className="font-mono font-bold text-sm text-amber-800">{streak} 连胜</strong>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Mode Options */}
-      <div className="w-full space-y-3.5">
-        {/* PVE Mode Card */}
-        <button
-          onClick={handleStartPve}
-          className="w-full p-4.5 bg-gradient-to-r from-[#FCFAF6] to-[#FAF5EB] hover:to-[#F4ECDC] border border-[#D5C7B4] hover:border-[#B93829]/60 rounded-3xl shadow-xs hover:shadow-md transition-all duration-200 transform active:scale-[0.98] flex items-center justify-between text-left group cursor-pointer"
-        >
-          <div className="flex items-center gap-4">
-            <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#B93829] to-[#902418] border-2 border-amber-300/80 flex items-center justify-center text-amber-100 shadow-md group-hover:scale-105 transition">
-              <Bot className="w-7 h-7" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-lg font-black font-serif text-[#2B231C] tracking-wide">
-                  人机弈算 · 极智对决
-                </h3>
-                <span className="text-[10px] bg-amber-100/90 text-amber-900 border border-amber-300/60 px-2 py-0.5 rounded-full font-bold">
-                  门票 10 积分
+              </h2>
+              <div className="flex items-center gap-1.5 text-xs text-[#6B5848] font-medium">
+                <span className="font-bold text-[#B93829]">Lv.{level}</span>
+                <span aria-hidden="true">·</span>
+                <span>{getRankTitle(level)}</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs text-[#5C493A] pt-1">
+                <Coins className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>可用积分</span>
+                <span className="text-[#B93829] font-black text-base font-mono tabular-nums">
+                  {points.toLocaleString()}
                 </span>
               </div>
-              <p className="text-xs text-[#6B5848] mt-1 leading-relaxed">
-                特级大师引擎 · 军师锦囊推演 · 胜局奖 30~50 积分
-              </p>
             </div>
-          </div>
-          <div className="w-8 h-8 rounded-full bg-white border border-[#D5C7B4] flex items-center justify-center text-[#B93829] group-hover:translate-x-1 group-hover:bg-[#B93829] group-hover:text-white transition shadow-2xs">
-            <ChevronRight className="w-4 h-4" />
-          </div>
-        </button>
 
-        {/* PVP Mode Card */}
-        <button
-          onClick={() => { soundManager.playClick(); setShowPvPModal(true); }}
-          className="w-full p-4.5 bg-gradient-to-r from-[#FCFAF6] to-[#FAF5EB] hover:to-[#F4ECDC] border border-[#D5C7B4] hover:border-[#2B231C]/60 rounded-3xl shadow-xs hover:shadow-md transition-all duration-200 transform active:scale-[0.98] flex items-center justify-between text-left group cursor-pointer"
-        >
-          <div className="flex items-center gap-4">
-            <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#2B231C] to-[#17130F] border-2 border-amber-300/80 flex items-center justify-center text-amber-100 shadow-md group-hover:scale-105 transition">
-              <Swords className="w-7 h-7" />
+            <div className="flex flex-col gap-2 items-end shrink-0">
+              <button
+                type="button"
+                onClick={() => { soundManager.playClick(); setShowPaymentModal(true); }}
+                className="px-3.5 py-2 bg-[#B93829] hover:bg-[#9B2B1E] active:scale-[0.98] text-amber-50 font-bold rounded-xl text-xs shadow-xs transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-200" />
+                <span>充值 Stars</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSignIn}
+                disabled={isSigningIn || isAlreadySignedInToday}
+                className={`px-3 py-2 font-bold rounded-xl text-xs border transition flex items-center gap-1.5 whitespace-nowrap ${
+                  isAlreadySignedInToday
+                    ? 'bg-stone-100 text-stone-500 border-stone-200 cursor-default'
+                    : 'bg-white hover:bg-[#FDF9F2] text-[#5C493A] border-[#D5C7B4] active:scale-[0.98] cursor-pointer'
+                }`}
+              >
+                {isAlreadySignedInToday ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>今日已领俸禄</span>
+                  </>
+                ) : (
+                  <>
+                    <Gift className="w-3.5 h-3.5 text-amber-600" />
+                    <span>{isSigningIn ? '领取中...' : '每日俸禄 +100'}</span>
+                  </>
+                )}
+              </button>
             </div>
-            <div>
-              <div className="flex items-center gap-2">
+          </div>
+
+          {/* Combat Stats Strip */}
+          <div className="pt-4 border-t border-[#3D281C]/10 grid grid-cols-4 gap-2 text-center">
+            <div className="py-2 px-1 bg-white rounded-xl border border-[#E5DDD0]">
+              <span className="text-[11px] text-[#7A6755] block mb-0.5">总局数</span>
+              <strong className="font-mono tabular-nums font-bold text-sm text-[#2B231C]">{totalMatches}</strong>
+            </div>
+            <div className="py-2 px-1 bg-white rounded-xl border border-[#E5DDD0]">
+              <span className="text-[11px] text-[#7A6755] block mb-0.5">胜率</span>
+              <strong className="font-mono tabular-nums font-bold text-sm text-[#B93829]">{winRate}%</strong>
+            </div>
+            <div className="py-2 px-1 bg-white rounded-xl border border-[#E5DDD0]">
+              <span className="text-[11px] text-[#7A6755] block mb-0.5">胜/平/负</span>
+              <span className="font-mono tabular-nums text-xs font-bold text-[#2B231C]">
+                {wins}/{draws}/{losses}
+              </span>
+            </div>
+            <div className="py-2 px-1 bg-white rounded-xl border border-[#E5DDD0]">
+              <span className="text-[11px] text-[#7A6755] block mb-0.5">连胜</span>
+              <strong className="font-mono tabular-nums font-bold text-sm text-amber-800">{streak}</strong>
+            </div>
+          </div>
+
+          {/* Community Link inside left column on desktop */}
+          <a
+            href={config.groupUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => soundManager.playClick()}
+            className="w-full p-3.5 bg-white hover:bg-[#FDF9F2] border border-[#DCD1C0] rounded-xl transition flex items-center justify-between group"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-amber-50 border border-amber-200/80 flex items-center justify-center text-[#B93829] shrink-0">
+                <Users className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[#2B231C] truncate">加入 Telegram 象棋研习社群</div>
+                <div className="text-[11px] text-[#7A6755] truncate">残局探讨 · 棋友切磋 · 排行榜</div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-[#B93829] group-hover:translate-x-0.5 transition shrink-0" />
+          </a>
+        </section>
+
+        {/* Right Column: Primary Game Modes */}
+        <section className="md:col-span-7 space-y-4">
+          {/* PVE Mode Card (Primary Focal Anchor) */}
+          <div className="bg-[#FCFAF6] border border-[#D5C7B4] rounded-2xl p-5 shadow-xs space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-[#B93829] to-[#8E2417] border border-amber-300/70 flex items-center justify-center text-amber-100 shadow-xs shrink-0">
+                  <Bot className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black font-serif text-[#2B231C] tracking-wide">
+                    人机弈算 · 极智对决
+                  </h3>
+                  <div className="text-xs text-[#6B5848] mt-0.5 flex flex-wrap items-center gap-1.5">
+                    <span>门票 10 积分</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#B93829] font-semibold">胜局奖 {selectedReward} 积分</span>
+                    <span aria-hidden="true">·</span>
+                    <span>军师锦囊辅助</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Difficulty & Side Selector */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div>
+                <span className="text-[11px] font-bold text-[#5C493A] block mb-1.5">选择 AI 段位</span>
+                <div className="grid grid-cols-4 gap-1 bg-white p-1 rounded-xl border border-[#DCD1C0]">
+                  {DIFFICULTY_OPTIONS.map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => { soundManager.playClick(); setSelectedDifficulty(opt.id); }}
+                      className={`py-1.5 px-1 rounded-lg text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                        selectedDifficulty === opt.id
+                          ? 'bg-[#B93829] text-white'
+                          : 'text-[#5C493A] hover:bg-stone-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold text-[#5C493A] block mb-1.5">选择先后手</span>
+                <div className="grid grid-cols-2 gap-1 bg-white p-1 rounded-xl border border-[#DCD1C0]">
+                  <button
+                    type="button"
+                    onClick={() => { soundManager.playClick(); setSelectedSide(Color.RED); }}
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                      selectedSide === Color.RED
+                        ? 'bg-[#B93829] text-white'
+                        : 'text-[#5C493A] hover:bg-stone-100'
+                    }`}
+                  >
+                    执红先走
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { soundManager.playClick(); setSelectedSide(Color.BLACK); }}
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                      selectedSide === Color.BLACK
+                        ? 'bg-[#1E2125] text-white'
+                        : 'text-[#5C493A] hover:bg-stone-100'
+                    }`}
+                  >
+                    执黑后走
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleStartPve}
+              className="w-full py-3 px-4 bg-[#B93829] hover:bg-[#9B2B1E] active:scale-[0.99] text-white font-bold rounded-xl shadow-xs transition flex items-center justify-center gap-2 text-sm cursor-pointer"
+            >
+              <span>开始人机对弈</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* PVP Mode Card */}
+          <button
+            type="button"
+            onClick={() => { soundManager.playClick(); setShowPvPModal(true); }}
+            className="w-full p-5 bg-[#FCFAF6] hover:bg-[#F7F1E5] border border-[#D5C7B4] hover:border-[#2B231C]/50 rounded-2xl shadow-xs transition active:scale-[0.99] flex items-center justify-between text-left group cursor-pointer"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-[#2B231C] to-[#17130F] border border-amber-300/60 flex items-center justify-center text-amber-100 shadow-xs shrink-0">
+                <Swords className="w-6 h-6" />
+              </div>
+              <div className="min-w-0">
                 <h3 className="text-lg font-black font-serif text-[#2B231C] tracking-wide">
                   擂台论剑 · 好友对弈
                 </h3>
-                <span className="text-[10px] bg-rose-100/90 text-rose-900 border border-rose-300/60 px-2 py-0.5 rounded-full font-bold">
-                  实时联机
-                </span>
+                <p className="text-xs text-[#6B5848] mt-0.5 truncate">
+                  实时联机同步 · 邀请 Telegram 好友或双人同屏博弈
+                </p>
               </div>
-              <p className="text-xs text-[#6B5848] mt-1 leading-relaxed">
-                创建专属棋局 · 转发 Telegram 邀请棋友同台博弈
-              </p>
             </div>
-          </div>
-          <div className="w-8 h-8 rounded-full bg-white border border-[#D5C7B4] flex items-center justify-center text-[#2B231C] group-hover:translate-x-1 group-hover:bg-[#2B231C] group-hover:text-white transition shadow-2xs">
-            <ChevronRight className="w-4 h-4" />
-          </div>
-        </button>
-
-        {/* Telegram Community */}
-        <a
-          href={config.groupUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          onClick={() => soundManager.playClick()}
-          className="w-full p-3.5 bg-white/75 hover:bg-white border border-[#DCD1C0] rounded-2xl shadow-2xs hover:shadow transition flex items-center justify-between group"
-        >
-          <div className="flex items-center space-x-3">
-            <div className="w-8 h-8 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-[#B93829]">
-              <Users className="w-4 h-4" />
+            <div className="w-9 h-9 rounded-full bg-white border border-[#D5C7B4] flex items-center justify-center text-[#2B231C] group-hover:bg-[#2B231C] group-hover:text-white transition shrink-0">
+              <ChevronRight className="w-4 h-4" />
             </div>
-            <div className="text-xs text-[#4A3D31]">
-              <span className="font-black text-[#2B231C]">加入 Telegram 象棋研习社群</span>
-              <p className="text-[10px] text-[#7A6755]">棋局切磋、残局解密与棋友风云榜</p>
-            </div>
-          </div>
-          <span className="text-xs text-[#B93829] font-bold group-hover:translate-x-0.5 transition">前往交流 ›</span>
-        </a>
+          </button>
+        </section>
       </div>
 
       {/* Rules Modal */}
@@ -346,6 +434,7 @@ export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpd
         onClose={() => setShowPaymentModal(false)}
         user={user}
         onSuccess={onRefreshUser}
+        onNotify={(t) => notify(t.message, t.tone)}
       />
 
       {/* PvP Setup & Invite Modal */}
@@ -355,6 +444,7 @@ export const Lobby: React.FC<Props> = ({ onStartGame, user, onRefreshUser, onUpd
         user={user}
         botAppUrl={config.botAppUrl}
         onEnterGameRoom={(gameId) => onStartGame('pvp', gameId)}
+        onNotify={(t) => notify(t.message, t.tone)}
       />
     </div>
   );

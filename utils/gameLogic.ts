@@ -448,3 +448,42 @@ export const boardToFen = (board: BoardState, turn: Color): string => {
     const turnChar = turn === Color.RED ? 'w' : 'b'; 
     return `${fen} ${turnChar}`;
 };
+
+// 从 FEN 串还原棋盘状态与当前轮次
+export const fenToBoard = (fen: string): { board: BoardState; turn: Color } => {
+    const [boardPart, turnPart] = fen.trim().split(/\s+/);
+    const rows = boardPart.split('/');
+    const board: BoardState = Array(ROWS).fill(null).map(() => Array(COLS).fill(null));
+
+    const charToType: Record<string, PieceType> = {
+        k: PieceType.GENERAL,
+        a: PieceType.ADVISOR,
+        b: PieceType.ELEPHANT,
+        n: PieceType.HORSE,
+        r: PieceType.CHARIOT,
+        c: PieceType.CANNON,
+        p: PieceType.SOLDIER
+    };
+
+    for (let y = 0; y < Math.min(ROWS, rows.length); y++) {
+        let x = 0;
+        for (const ch of rows[y]) {
+            if (x >= COLS) break;
+            if (ch >= '1' && ch <= '9') {
+                x += parseInt(ch, 10);
+            } else {
+                const lower = ch.toLowerCase();
+                const type = charToType[lower];
+                if (type) {
+                    const color = ch === ch.toUpperCase() ? Color.RED : Color.BLACK;
+                    board[y][x] = { type, color, id: `${color}-${type}-${x}-${y}` };
+                }
+                x++;
+            }
+        }
+    }
+
+    const turn = turnPart === 'b' ? Color.BLACK : Color.RED;
+    return { board, turn };
+};
+
