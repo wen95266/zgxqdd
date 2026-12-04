@@ -1,5 +1,5 @@
-import { BoardState, Color, Move, Piece, PieceType, Position, ROWS, COLS } from '../types';
-import { getValidMoves, willBeChecked, PIECE_VALUES, isKingInDanger, isSquareAttacked, boardToFen } from './gameLogic';
+import { BoardState, Color, Move, Piece, PieceType, ROWS, COLS } from '../types';
+import { getValidMoves, willBeChecked, boardToFen } from './gameLogic';
 import { PIECE_CHARS } from '../constants';
 import { getBookMove, getBookSuggestions } from './openingBook';
 
@@ -7,1131 +7,2395 @@ export type AIDifficulty = 'beginner' | 'intermediate' | 'master' | 'grandmaster
 
 // ================= 引擎深度与搜索配置 =================
 export const DEPTH_MAP: Record<AIDifficulty, number> = {
-  beginner: 2,
-  intermediate: 4,
-  master: 6,
-  grandmaster: 7,
+  beginner: 3,
+  intermediate: 6,
+  master: 9,
+  grandmaster: 12,
 };
 
-const SUGGESTION_DEPTH = 3; 
-const INFINITY = 999999;
+const SUGGESTION_DEPTH = 6;
+const INFINITY_SCORE = 999999;
 const MATE_SCORE = 50000;
-const MAX_PLY = 36;
+const MATE_THRESHOLD = 48000;
+const MAX_PLY = 64;
+const BOARD_LEN = 90;
 
-// ================= Zobrist Hashing (增量哈希) =================
-const ZOBRIST_TABLE: number[][][] = [];
-let ZOBRIST_SIDE: number = 0;
+// 内部紧凑棋子编码：0 = 空；1..7 = 红方；9..15 = 黑方 (bit 3 表示黑方)
+const PT_EMPTY = 0;
+const PT_GENERAL = 1;
+const PT_ADVISOR = 2;
+const PT_ELEPHANT = 3;
+const PT_HORSE = 4;
+const PT_CHARIOT = 5;
+const PT_CANNON = 6;
+const PT_SOLDIER = 7;
 
-const initZobrist = () => {
-    if (ZOBRIST_TABLE.length > 0) return;
-    const rand32 = () => Math.floor(Math.random() * 0xFFFFFFFF);
+const SIDE_RED = 0;
+const SIDE_BLACK = 1;
 
-    for (let y = 0; y < ROWS; y++) {
-        const row: number[][] = [];
-        for (let x = 0; x < COLS; x++) {
-            const pieces: number[] = [];
-            for (let i = 0; i < 14; i++) {
-                pieces.push(rand32());
-            }
-            row.push(pieces);
-        }
-        ZOBRIST_TABLE.push(row);
-    }
-    ZOBRIST_SIDE = rand32();
+const makeCode = (side: number, pt: number): number => (side << 3) | pt;
+const codeSide = (code: number): number => code >> 3;
+const codeType = (code: number): number => code & 7;
+
+// 走法紧凑编码：from (0..89) | (to (0..89) << 7)
+const encodeMove = (from: number, to: number): number => from | (to << 7);
+const moveFrom = (m: number): number => m & 0x7f;
+const moveTo = (m: number): number => (m >> 7) & 0x7f;
+
+const toObjMove = (m: number): Move => {
+  const f = moveFrom(m);
+  const t = moveTo(m);
+  return {
+    from: { x: f % 9, y: (f / 9) | 0 },
+    to: { x: t % 9, y: (t / 9) | 0 },
+  };
 };
 
-initZobrist();
+// ================= 确定性伪随机生成双 32 位 Zobrist 表 =================
+const ZOBRIST_HI = new Uint32Array(BOARD_LEN * 16);
+const ZOBRIST_LO = new Uint32Array(BOARD_LEN * 16);
+let ZOBRIST_SIDE_HI = 0;
+let ZOBRIST_SIDE_LO = 0;
 
-const getPieceIndex = (p: { type: PieceType, color: Color }): number => {
-    let idx = 0;
-    switch (p.type) {
-        case PieceType.GENERAL: idx = 0; break;
-        case PieceType.ADVISOR: idx = 1; break;
-        case PieceType.ELEPHANT: idx = 2; break;
-        case PieceType.HORSE: idx = 3; break;
-        case PieceType.CHARIOT: idx = 4; break;
-        case PieceType.CANNON: idx = 5; break;
-        case PieceType.SOLDIER: idx = 6; break;
-    }
-    if (p.color === Color.BLACK) idx += 7;
-    return idx;
+(() => {
+  let seed = 0x9e3779b9;
+  const nextRand32 = (): number => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  };
+  for (let i = 0; i < ZOBRIST_HI.length; i++) {
+    ZOBRIST_HI[i] = nextRand32();
+    ZOBRIST_LO[i] = nextRand32();
+  }
+  ZOBRIST_SIDE_HI = nextRand32();
+  ZOBRIST_SIDE_LO = nextRand32();
+})();
+
+// ================= 置换表 (双 32-bit 校验 + 分代替换 TypedArray TT) =================
+const TT_BITS = 19; // 524,288 entries (~9MB)
+const TT_SIZE = 1 << TT_BITS;
+const TT_MASK = TT_SIZE - 1;
+
+const ttKeyHi = new Uint32Array(TT_SIZE);
+const ttKeyLo = new Uint32Array(TT_SIZE);
+const ttMove = new Int32Array(TT_SIZE);
+const ttScore = new Int32Array(TT_SIZE);
+const ttDepth = new Int8Array(TT_SIZE);
+const ttFlag = new Uint8Array(TT_SIZE); // 0=NONE, 1=EXACT, 2=LOWER, 3=UPPER
+const ttGen = new Uint8Array(TT_SIZE);
+let currentTTGen = 1;
+
+const TT_NONE = 0;
+const TT_EXACT = 1;
+const TT_LOWER = 2;
+const TT_UPPER = 3;
+
+const scoreToTT = (score: number, ply: number): number => {
+  if (score > MATE_THRESHOLD) return score + ply;
+  if (score < -MATE_THRESHOLD) return score - ply;
+  return score;
 };
 
-export const computeHash = (board: BoardState, turn: Color): number => {
-    let h = 0;
-    for (let y = 0; y < ROWS; y++) {
-        for (let x = 0; x < COLS; x++) {
-            const p = board[y][x];
-            if (p) {
-                h ^= ZOBRIST_TABLE[y][x][getPieceIndex(p)];
-            }
-        }
-    }
-    if (turn === Color.BLACK) h ^= ZOBRIST_SIDE;
-    return h;
+const scoreFromTT = (score: number, ply: number): number => {
+  if (score > MATE_THRESHOLD) return score - ply;
+  if (score < -MATE_THRESHOLD) return score + ply;
+  return score;
 };
 
-// O(1) 极速增量哈希更新
-const updateHash = (
-    currentHash: number,
-    from: Position,
-    to: Position,
-    piece: { type: PieceType, color: Color },
-    capturedPiece: { type: PieceType, color: Color } | null
-): number => {
-    const pIdx = getPieceIndex(piece);
-    let h = currentHash ^ ZOBRIST_TABLE[from.y][from.x][pIdx] ^ ZOBRIST_TABLE[to.y][to.x][pIdx];
-    if (capturedPiece) {
-        h ^= ZOBRIST_TABLE[to.y][to.x][getPieceIndex(capturedPiece)];
-    }
-    h ^= ZOBRIST_SIDE;
-    return h;
-};
+// ================= 启发式表与预分配栈 =================
+const killer1 = new Int32Array(MAX_PLY);
+const killer2 = new Int32Array(MAX_PLY);
+const counterMovesFlat = new Int32Array(BOARD_LEN * BOARD_LEN);
+const historyFlat = new Int32Array(BOARD_LEN * BOARD_LEN);
 
-// ================= 置换表 (Transposition Table) =================
-interface TTEntry {
-    depth: number;
-    score: number;
-    flag: 0 | 1 | 2; // 0: EXACT, 1: LOWERBOUND (BETA CUTOFF), 2: UPPERBOUND (ALPHA)
-    bestMove?: Move;
-}
-const TT = new Map<number, TTEntry>();
+const moveStack: Int32Array[] = Array.from({ length: MAX_PLY + 4 }, () => new Int32Array(140));
+const scoreStack: Int32Array[] = Array.from({ length: MAX_PLY + 4 }, () => new Int32Array(140));
 
-const cleanTT = () => {
-    if (TT.size > 300000) TT.clear();
-};
-
-// ================= 杀手着法、对策着法与历史启发表 =================
-const killerMoves: (Move | null)[][] = Array(MAX_PLY).fill(null).map(() => [null, null]);
-
-// counterMoves[fromY][fromX][toY][toX]: 存储对上一手着法的最佳针对反击
-const counterMoves: (Move | null)[][][][] = Array(ROWS).fill(null).map(() =>
-    Array(COLS).fill(null).map(() =>
-        Array(ROWS).fill(null).map(() => Array(COLS).fill(null))
-    )
+// LMR 对数削减查找表
+const LMR_TABLE: number[][] = Array.from({ length: MAX_PLY + 1 }, (_, d) =>
+  Array.from({ length: 140 }, (__, m) => {
+    if (d < 3 || m < 3) return 0;
+    return Math.max(1, Math.floor(0.55 + (Math.log(d) * Math.log(m)) / 2.05));
+  })
 );
 
-const historyTable: number[][][][] = Array(ROWS).fill(0).map(() => 
-    Array(COLS).fill(0).map(() => 
-        Array(ROWS).fill(0).map(() => Array(COLS).fill(0))
-    )
-);
-
-const resetSearchTables = () => {
-    for (let i = 0; i < MAX_PLY; i++) {
-        killerMoves[i][0] = null;
-        killerMoves[i][1] = null;
-    }
-    for (let y = 0; y < ROWS; y++) {
-        for (let x = 0; x < COLS; x++) {
-            for (let ty = 0; ty < ROWS; ty++) {
-                historyTable[y][x][ty].fill(0);
-                for (let tx = 0; tx < COLS; tx++) {
-                    counterMoves[y][x][ty][tx] = null;
-                }
-            }
-        }
-    }
+const resetSearchHeuristics = () => {
+  killer1.fill(0);
+  killer2.fill(0);
+  counterMovesFlat.fill(0);
+  // 历史分衰减保留，加速相邻回合启发
+  for (let i = 0; i < historyFlat.length; i++) {
+    historyFlat[i] = historyFlat[i] >> 2;
+  }
+  currentTTGen = (currentTTGen + 1) & 0xff;
+  if (currentTTGen === 0) {
+    ttFlag.fill(0);
+    currentTTGen = 1;
+  }
 };
 
-// ================= 精准位置价值表 (Piece-Square Tables) =================
-// 坐标系统：r=0 敌方底线 (最深处)，r=9 我方底线 (出生点)
-const PAWN_PST = [
-    [  0,   5,  10,  20,  25,  20,  10,   5,   0], // r=0 敌底线 (老卒无功，比宫顶线低)
-    [ 30,  45,  75,  95, 110,  95,  75,  45,  30], // r=1 宫顶线 (直封将门，最致命)
-    [ 25,  40,  65,  85,  90,  85,  65,  40,  25], // r=2 敌方下二路 (威胁极大)
-    [ 20,  30,  45,  60,  65,  60,  45,  30,  20], // r=3 敌方卒林
-    [ 15,  20,  35,  50,  55,  50,  35,  20,  15], // r=4 渡河前线
-    [  0,   0,   5,   0,  15,   0,   5,   0,   0], // r=5 我方河沿
-    [  0,   0,   5,   0,  10,   0,   5,   0,   0], // r=6 我方兵林 (中兵+三七兵挺起)
-    [  0,   0,   0,   0,   0,   0,   0,   0,   0], // r=7
-    [  0,   0,   0,   0,   0,   0,   0,   0,   0], // r=8
-    [  0,   0,   0,   0,   0,   0,   0,   0,   0], // r=9
+// ================= 中/残局双阶段子力价值与 PST =================
+// 中局与残局分值 (index = pt 1..7)
+const MG_VAL = [0, 10000, 225, 215, 415, 1000, 485, 75];
+const EG_VAL = [0, 10000, 240, 230, 465, 1060, 425, 120];
+// SEE 静态交换基准值
+const SEE_VAL = [0, 20000, 220, 210, 430, 1000, 460, 100];
+
+// 坐标约定：row 0 为敌方底线，row 9 为我方底线 (90 格展开)
+const PAWN_MG_PST = [
+  0,  5, 10, 20, 25, 20, 10,  5,  0,
+ 35, 50, 80,100,115,100, 80, 50, 35,
+ 30, 45, 70, 90, 95, 90, 70, 45, 30,
+ 20, 35, 50, 65, 70, 65, 50, 35, 20,
+ 15, 25, 40, 55, 60, 55, 40, 25, 15,
+  0,  0,  8,  0, 18,  0,  8,  0,  0,
+  0,  0,  8,  0, 14,  0,  8,  0,  0,
+  0,  0,  0,  0,  0,  0,  0,  0,  0,
+  0,  0,  0,  0,  0,  0,  0,  0,  0,
+  0,  0,  0,  0,  0,  0,  0,  0,  0,
 ];
 
-const ROOK_PST = [
-    [ 25,  35,  30,  45,  40,  45,  30,  35,  25], // r=0 锁底线 (控九宫底线)
-    [ 35,  50,  45,  60,  55,  60,  45,  50,  35], // r=1 敌方咽喉线 (下二道，极强；尤其占肋c=3,5)
-    [ 20,  30,  25,  45,  40,  45,  25,  30,  20], // r=2 敌方宫顶 (肋车压制)
-    [ 25,  35,  30,  45,  40,  45,  30,  35,  25], // r=3 敌方卒林 (巡河抓子压马)
-    [ 20,  25,  25,  35,  35,  35,  25,  25,  20], // r=4 楚河汉界 (骑河车)
-    [ 15,  20,  20,  30,  30,  30,  20,  20,  15], // r=5 我方巡河线
-    [  5,  15,  15,  25,  25,  25,  15,  15,   5], // r=6
-    [  0,  10,  10,  15,  15,  15,  10,  10,   0], // r=7
-    [ -5,  10,   5,  15,  15,  15,   5,  10,  -5], // r=8
-    [-20,   5,   0,  10,   5,  10,   0,   5, -20], // r=9 初始底角车 (未出动惩罚)
+const PAWN_EG_PST = [
+  0,  5, 12, 22, 26, 22, 12,  5,  0,
+ 45, 65,105,140,160,140,105, 65, 45,
+ 40, 60, 95,125,135,125, 95, 60, 40,
+ 30, 45, 70, 95,100, 95, 70, 45, 30,
+ 20, 30, 50, 70, 75, 70, 50, 30, 20,
+  2,  2, 10,  2, 15,  2, 10,  2,  2,
+  0,  0,  6,  0, 10,  0,  6,  0,  0,
+  0,  0,  0,  0,  0,  0,  0,  0,  0,
+  0,  0,  0,  0,  0,  0,  0,  0,  0,
+  0,  0,  0,  0,  0,  0,  0,  0,  0,
 ];
 
-const HORSE_PST = [
-    [-10,   0,   5,  15,  15,  15,   5,   0, -10], // r=0
-    [  5,  35,  45,  55,  40,  55,  45,  35,   5], // r=1 卧槽马 (c=2,6)、挂角位 (c=3,5)
-    [ 10,  30,  45,  60,  50,  60,  45,  30,  10], // r=2 钓鱼马前沿
-    [ 15,  25,  35,  45,  45,  45,  35,  25,  15], // r=3 敌方卒林跃进
-    [ 10,  20,  30,  35,  35,  35,  30,  20,  10], // r=4 跃马过河
-    [  5,  15,  25,  30,  30,  30,  25,  15,   5], // r=5 巡河马
-    [  0,  10,  20,  25,  20,  25,  20,  10,   0], // r=6 正马盘头
-    [ -5,   5,  15,  10,   0,  10,  15,   5,  -5], // r=7
-    [-15,   0,   5,   0,-130,   0,   5,   0, -15], // r=8 (窝心马 r=8, c=4 极重惩罚 -130)
-    [-25, -10,  -5,  -5, -30,  -5,  -5, -10, -25], // r=9 初始位
+const ROOK_MG_PST = [
+ 24, 34, 30, 44, 38, 44, 30, 34, 24,
+ 36, 52, 48, 64, 58, 64, 48, 52, 36,
+ 22, 32, 28, 46, 40, 46, 28, 32, 22,
+ 26, 36, 34, 46, 42, 46, 34, 36, 26,
+ 20, 28, 28, 38, 36, 38, 28, 28, 20,
+ 14, 22, 22, 32, 30, 32, 22, 22, 14,
+  4, 16, 16, 26, 24, 26, 16, 16,  4,
+ -2, 10, 10, 18, 16, 18, 10, 10, -2,
+ -6, 12,  6, 18, 14, 18,  6, 12, -6,
+-22,  6,  0, 12,  4, 12,  0,  6,-22,
 ];
 
-const CANNON_PST = [
-    [ 20,  20,  20,  25,  35,  25,  20,  20,  20], // r=0 沉底炮 (威胁将门底线)
-    [ 15,  20,  20,  25,  40,  25,  20,  20,  15], // r=1
-    [ 25,  30,  30,  45,  55,  45,  30,  30,  25], // r=2 炮火主攻线 (夹车炮/肋炮/当头)
-    [ 15,  20,  20,  30,  45,  30,  20,  20,  15], // r=3 压制卒林
-    [ 10,  15,  15,  25,  35,  25,  15,  15,  10], // r=4
-    [  5,  10,  10,  20,  30,  20,  10,  10,   5], // r=5
-    [  0,   5,   5,  15,  25,  15,   5,   5,   0], // r=6
-    [  5,   0,  15,  10,  45,  10,  15,   0,   5], // r=7 初始炮台 / 当头炮 (c=4)
-    [  0,   0,   0,   5,  15,   5,   0,   0,   0], // r=8
-    [ -5,   0,   0,   0,   5,   0,   0,   0,  -5], // r=9
+const ROOK_EG_PST = [
+ 28, 36, 34, 46, 42, 46, 34, 36, 28,
+ 38, 50, 48, 62, 58, 62, 48, 50, 38,
+ 26, 34, 32, 46, 42, 46, 32, 34, 26,
+ 24, 32, 30, 42, 38, 42, 30, 32, 24,
+ 20, 26, 26, 34, 32, 34, 26, 26, 20,
+ 14, 20, 20, 28, 26, 28, 20, 20, 14,
+  8, 14, 14, 20, 18, 20, 14, 14,  8,
+  4, 10, 10, 14, 12, 14, 10, 10,  4,
+  0,  8,  6, 12, 10, 12,  6,  8,  0,
+ -8,  4,  0,  8,  4,  8,  0,  4, -8,
+];
+
+const HORSE_MG_PST = [
+-14, -2,  4, 14, 12, 14,  4, -2,-14,
+  4, 38, 52, 60, 42, 60, 52, 38,  4,
+ 10, 34, 50, 65, 52, 65, 50, 34, 10,
+ 14, 28, 40, 50, 48, 50, 40, 28, 14,
+ 10, 22, 34, 40, 38, 40, 34, 22, 10,
+  4, 16, 28, 32, 32, 32, 28, 16,  4,
+ -2, 12, 22, 26, 22, 26, 22, 12, -2,
+ -6,  6, 18, 12,  0, 12, 18,  6, -6,
+-18,  0,  6,  0,-135, 0,  6,  0,-18,
+-28,-12, -6, -6,-32, -6, -6,-12,-28,
+];
+
+const HORSE_EG_PST = [
+-10,  0,  8, 18, 16, 18,  8,  0,-10,
+  8, 42, 56, 65, 48, 65, 56, 42,  8,
+ 14, 38, 54, 68, 56, 68, 54, 38, 14,
+ 16, 30, 44, 54, 52, 54, 44, 30, 16,
+ 12, 24, 36, 44, 42, 44, 36, 24, 12,
+  6, 18, 28, 34, 34, 34, 28, 18,  6,
+  0, 12, 22, 26, 22, 26, 22, 12,  0,
+ -4,  6, 16, 12,  2, 12, 16,  6, -4,
+-14,  2,  6,  2,-115, 2,  6,  2,-14,
+-22, -8, -4, -4,-26, -4, -4, -8,-22,
+];
+
+const CANNON_MG_PST = [
+ 18, 20, 20, 26, 38, 26, 20, 20, 18,
+ 14, 18, 20, 26, 42, 26, 20, 18, 14,
+ 22, 28, 30, 44, 56, 44, 30, 28, 22,
+ 14, 20, 22, 30, 44, 30, 22, 20, 14,
+  8, 14, 16, 26, 36, 26, 16, 14,  8,
+  4, 10, 12, 20, 30, 20, 12, 10,  4,
+  0,  6,  8, 16, 26, 16,  8,  6,  0,
+  4,  0, 16, 12, 48, 12, 16,  0,  4,
+  0,  0,  2,  6, 18,  6,  2,  0,  0,
+ -6,  0,  0,  0,  6,  0,  0,  0, -6,
+];
+
+const CANNON_EG_PST = [
+ 14, 16, 16, 20, 26, 20, 16, 16, 14,
+ 10, 14, 16, 20, 28, 20, 16, 14, 10,
+ 12, 16, 18, 24, 32, 24, 18, 16, 12,
+  8, 12, 14, 20, 26, 20, 14, 12,  8,
+  4,  8, 10, 16, 22, 16, 10,  8,  4,
+  2,  6,  8, 12, 16, 12,  8,  6,  2,
+  0,  4,  6,  8, 12,  8,  6,  4,  0,
+  0,  0,  8,  6, 16,  6,  8,  0,  0,
+ -2,  0,  0,  4, 10,  4,  0,  0, -2,
+ -6, -2,  0,  0,  4,  0,  0, -2, -6,
 ];
 
 const ADVISOR_PST = [
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  0,  0,  0, 0, 0, 0],
-    [0, 0, 0,  5,  0,  5, 0, 0, 0], // r=7
-    [0, 0, 0,  0, 20,  0, 0, 0, 0], // r=8 羊角士/士中
-    [0, 0, 0,  5,  0,  5, 0, 0, 0], // r=9 初始士位
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 0, 0, 0,0,0,0,
+  0,0,0, 6, 0, 6,0,0,0,
+  0,0,0, 0,24, 0,0,0,0,
+  0,0,0, 8, 0, 8,0,0,0,
 ];
 
 const ELEPHANT_PST = [
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 8, 0,  0, 0, 8, 0, 0], // r=5
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 0, 0, 25, 0, 0, 0, 0], // r=7 中相连环
-    [0, 0, 0, 0,  0, 0, 0, 0, 0],
-    [0, 0, 5, 0,  0, 0, 5, 0, 0], // r=9 初始底相
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0,10,0, 0,0,10,0,0,
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0, 0,0,28,0, 0,0,0,
+  0,0, 0,0, 0,0, 0,0,0,
+  0,0, 8,0, 0,0, 8,0,0,
 ];
 
-// ================= 象棋高阶战略评估体系 =================
-export const evaluateBoard = (board: BoardState, turn: Color): number => {
-    let redScore = 0;
-    let blackScore = 0;
+// ================= 预计算坐标偏移与棋子跳转表 =================
+const ORTHO_DIRS = [
+  [0, -1],
+  [0, 1],
+  [-1, 0],
+  [1, 0],
+];
 
-    let redAdvisors = 0;
-    let blackAdvisors = 0;
-    let redElephants = 0;
-    let blackElephants = 0;
-    let redMajors = 0; // 车马炮大子总数
-    let blackMajors = 0;
+const HORSE_STEPS = [
+  { dx: 1, dy: -2, lx: 0, ly: -1 },
+  { dx: -1, dy: -2, lx: 0, ly: -1 },
+  { dx: 1, dy: 2, lx: 0, ly: 1 },
+  { dx: -1, dy: 2, lx: 0, ly: 1 },
+  { dx: 2, dy: -1, lx: 1, ly: 0 },
+  { dx: 2, dy: 1, lx: 1, ly: 0 },
+  { dx: -2, dy: -1, lx: -1, ly: 0 },
+  { dx: -2, dy: 1, lx: -1, ly: 0 },
+];
 
-    let redKingPos = { x: 4, y: 9 };
-    let blackKingPos = { x: 4, y: 0 };
+// 从目标格反查敌马位置时的马腿偏移
+const HORSE_ATTACK_CHECKS = [
+  { hx: -1, hy: -2, lx: -1, ly: -1 },
+  { hx: 1, hy: -2, lx: 1, ly: -1 },
+  { hx: -1, hy: 2, lx: -1, ly: 1 },
+  { hx: 1, hy: 2, lx: 1, ly: 1 },
+  { hx: -2, hy: -1, lx: -1, ly: -1 },
+  { hx: -2, hy: 1, lx: -1, ly: 1 },
+  { hx: 2, hy: -1, lx: 1, ly: -1 },
+  { hx: 2, hy: 1, lx: 1, ly: 1 },
+];
 
-    const redHorses: { x: number, y: number }[] = [];
-    const blackHorses: { x: number, y: number }[] = [];
-    const redChariots: { x: number, y: number }[] = [];
-    const blackChariots: { x: number, y: number }[] = [];
-    const redCannons: { x: number, y: number }[] = [];
-    const blackCannons: { x: number, y: number }[] = [];
+const ELEPHANT_STEPS = [
+  { dx: 2, dy: 2, ex: 1, ey: 1 },
+  { dx: 2, dy: -2, ex: 1, ey: -1 },
+  { dx: -2, dy: 2, ex: -1, ey: 1 },
+  { dx: -2, dy: -2, ex: -1, ey: -1 },
+];
 
-    // 第一遍扫描：统计基础分、大子数量、位置矩阵
-    for (let y = 0; y < ROWS; y++) {
-        for (let x = 0; x < COLS; x++) {
-            const p = board[y][x];
-            if (!p) continue;
-            
-            let val = PIECE_VALUES[p.type];
-            const isRed = p.color === Color.RED;
+const ADVISOR_STEPS = [
+  [1, 1],
+  [1, -1],
+  [-1, 1],
+  [-1, -1],
+];
 
-            if (p.type === PieceType.CHARIOT || p.type === PieceType.HORSE || p.type === PieceType.CANNON) {
-                if (isRed) redMajors++;
-                else blackMajors++;
-            }
-
-            if (p.type === PieceType.HORSE) {
-                if (isRed) redHorses.push({ x, y });
-                else blackHorses.push({ x, y });
-            } else if (p.type === PieceType.CHARIOT) {
-                if (isRed) redChariots.push({ x, y });
-                else blackChariots.push({ x, y });
-            } else if (p.type === PieceType.CANNON) {
-                if (isRed) redCannons.push({ x, y });
-                else blackCannons.push({ x, y });
-            }
-
-            // PST 偏移
-            const r = isRed ? y : (9 - y);
-            const c = x;
-            let pstVal = 0;
-            switch (p.type) {
-                case PieceType.SOLDIER: pstVal = PAWN_PST[r][c]; break;
-                case PieceType.CHARIOT: pstVal = ROOK_PST[r][c]; break;
-                case PieceType.HORSE: pstVal = HORSE_PST[r][c]; break;
-                case PieceType.CANNON: pstVal = CANNON_PST[r][c]; break;
-                case PieceType.ADVISOR: pstVal = ADVISOR_PST[r][c]; break;
-                case PieceType.ELEPHANT: pstVal = ELEPHANT_PST[r][c]; break;
-                case PieceType.GENERAL:
-                    if (isRed) redKingPos = { x, y };
-                    else blackKingPos = { x, y };
-                    if (c === 4) pstVal = 10;
-                    break;
-            }
-
-            const totalPieceVal = val + pstVal;
-            if (isRed) {
-                redScore += totalPieceVal;
-                if (p.type === PieceType.ADVISOR) redAdvisors++;
-                if (p.type === PieceType.ELEPHANT) redElephants++;
-            } else {
-                blackScore += totalPieceVal;
-                if (p.type === PieceType.ADVISOR) blackAdvisors++;
-                if (p.type === PieceType.ELEPHANT) blackElephants++;
-            }
-        }
-    }
-
-    // 残局阶段判断 (双方大子合计 <= 4 时进入深残局，马优于炮，过河兵价值暴涨)
-    const isEndgame = (redMajors + blackMajors) <= 4;
-    if (isEndgame) {
-        // 残局马胜炮，炮由于缺少炮架价值轻微下降
-        redScore += redHorses.length * 30 - redCannons.length * 25;
-        blackScore += blackHorses.length * 30 - blackCannons.length * 25;
-    }
-
-    // 第二遍扫描：动态残局过河兵升值与深层战术特征
-    for (let y = 0; y < ROWS; y++) {
-        for (let x = 0; x < COLS; x++) {
-            const p = board[y][x];
-            if (!p) continue;
-
-            const isRed = p.color === Color.RED;
-            let tacticalBonus = 0;
-
-            if (p.type === PieceType.SOLDIER) {
-                const crossed = isRed ? y <= 4 : y >= 5;
-                if (crossed) {
-                    tacticalBonus += 120; // 基础过河红利
-                    // 逼近敌方九宫肋道或中路 (x: 3~5)
-                    if (x >= 3 && x <= 5) {
-                        tacticalBonus += 45;
-                    }
-                    // 深入敌腹宫顶线 (最强进攻位)
-                    if (isRed) {
-                        if (y <= 2) tacticalBonus += 70;
-                        if (y <= 1 && x >= 3 && x <= 5) tacticalBonus += 100;
-                        if (y === 0) tacticalBonus -= 45; // 老兵坐底无功惩罚
-                    } else {
-                        if (y >= 7) tacticalBonus += 70;
-                        if (y >= 8 && x >= 3 && x <= 5) tacticalBonus += 100;
-                        if (y === 9) tacticalBonus -= 45; // 老卒坐底无功惩罚
-                    }
-                    // 残局"卒子顶大车"价值暴增机制
-                    if (isEndgame) {
-                        const distToPalace = isRed ? y : (9 - y);
-                        if (distToPalace <= 3) {
-                            tacticalBonus += (4 - distToPalace) * 85; // 越贴近九宫，价值逼近大子
-                        }
-                    }
-                }
-            }
-            else if (p.type === PieceType.CHARIOT) {
-                // 巡河车 (红车y=5, 黑车y=4) 与 骑河车 (红车y=4, 黑车y=5)
-                if ((isRed && y === 5) || (!isRed && y === 4)) tacticalBonus += 30;
-                if ((isRed && y === 4) || (!isRed && y === 5)) tacticalBonus += 35;
-                
-                // 占肋线 (x=3 或 x=5，肋道锁喉，直逼将门要害)
-                if (x === 3 || x === 5) {
-                    tacticalBonus += 45;
-                }
-
-                // 下二道锁将 (红车控y=1, 黑车控y=8，兵家极重杀势)
-                if ((isRed && y === 1) || (!isRed && y === 8)) {
-                    tacticalBonus += 50;
-                }
-
-                // 锁底线 (红车控y=0, 黑车控y=9)
-                if ((isRed && y === 0) || (!isRed && y === 9)) {
-                    tacticalBonus += 40;
-                }
-
-                // 车占通头路/半通头路检查
-                let hasFriendlyPawn = false;
-                let hasEnemyPawn = false;
-                for (let ty = 0; ty < ROWS; ty++) {
-                    const tp = board[ty][x];
-                    if (tp && tp.type === PieceType.SOLDIER) {
-                        if (tp.color === p.color) hasFriendlyPawn = true;
-                        else hasEnemyPawn = true;
-                    }
-                }
-                if (!hasFriendlyPawn && !hasEnemyPawn) tacticalBonus += 35; // 全通畅大道
-                else if (!hasFriendlyPawn) tacticalBonus += 20; // 半通畅要道
-            } 
-            else if (p.type === PieceType.HORSE) {
-                // 别马腿检测 (别马腿严重制约自由度)
-                let blockedLegs = 0;
-                const horseDirs = [
-                    { leg: [0, -1] },
-                    { leg: [0, 1] },
-                    { leg: [-1, 0] },
-                    { leg: [1, 0] }
-                ];
-                for (const d of horseDirs) {
-                    const lx = x + d.leg[0];
-                    const ly = y + d.leg[1];
-                    if (lx >= 0 && lx < COLS && ly >= 0 && ly < ROWS && board[ly][lx]) {
-                        blockedLegs++;
-                    }
-                }
-                tacticalBonus -= blockedLegs * 18;
-                if (blockedLegs >= 3) tacticalBonus -= 35; // 濒临死马重罚
-                
-                // 卧槽马、挂角马与钓鱼马 (象棋核心破城战术)
-                if (isRed) {
-                    if (y === 1 && (x === 2 || x === 6)) tacticalBonus += 75; // 卧槽马
-                    if (y === 2 && (x === 3 || x === 5)) tacticalBonus += 65; // 挂角马
-                    if (y === 2 && (x === 2 || x === 6)) tacticalBonus += 60; // 钓鱼马
-                    if (y === 3 && (x === 3 || x === 5)) tacticalBonus += 50; // 高钓马
-                } else {
-                    if (y === 8 && (x === 2 || x === 6)) tacticalBonus += 75;
-                    if (y === 7 && (x === 3 || x === 5)) tacticalBonus += 65;
-                    if (y === 7 && (x === 2 || x === 6)) tacticalBonus += 60;
-                    if (y === 6 && (x === 3 || x === 5)) tacticalBonus += 50;
-                }
-            } 
-            else if (p.type === PieceType.CANNON) {
-                // 镇中路当头炮
-                if (x === 4) {
-                    tacticalBonus += 40;
-                }
-                // 沉底炮 (红炮 y=0, 黑炮 y=9)
-                if ((isRed && y === 0) || (!isRed && y === 9)) {
-                    tacticalBonus += 45;
-                }
-                // 检测对准敌方老将的空头炮或沉底炮 (直逼将门)
-                const enemyKing = isRed ? blackKingPos : redKingPos;
-                if (x === enemyKing.x) {
-                    let screenCount = 0;
-                    const startY = Math.min(y, enemyKing.y) + 1;
-                    const endY = Math.max(y, enemyKing.y);
-                    for (let cy = startY; cy < endY; cy++) {
-                        if (board[cy][x]) screenCount++;
-                    }
-                    if (screenCount === 0) {
-                        tacticalBonus += 300; // 致命空头炮，将门完全敞开！
-                    } else if (screenCount === 1) {
-                        tacticalBonus += 55; // 隔单子瞄将
-                    }
-                }
-            }
-
-            if (isRed) redScore += tacticalBonus;
-            else blackScore += tacticalBonus;
-        }
-    }
-
-    // 第三部分：大师子力协同与杀法组合拳
-    // 1. 连环马 (相互防守)
-    if (redHorses.length === 2) {
-        const h1 = redHorses[0];
-        const h2 = redHorses[1];
-        const dx = Math.abs(h1.x - h2.x);
-        const dy = Math.abs(h1.y - h2.y);
-        if ((dx === 1 && dy === 2) || (dx === 2 && dy === 1)) {
-            redScore += 45; // 红方连环马，固若金汤
-        }
-    }
-    if (blackHorses.length === 2) {
-        const h1 = blackHorses[0];
-        const h2 = blackHorses[1];
-        const dx = Math.abs(h1.x - h2.x);
-        const dy = Math.abs(h1.y - h2.y);
-        if ((dx === 1 && dy === 2) || (dx === 2 && dy === 1)) {
-            blackScore += 45; // 黑方连环马
-        }
-    }
-
-    // 2. 双车错 (双车深入敌方底线两道杀势)
-    if (redChariots.length === 2) {
-        const inEnemyTerritory = redChariots.filter(c => c.y <= 2).length;
-        if (inEnemyTerritory === 2) redScore += 160; // 双车错杀势
-    }
-    if (blackChariots.length === 2) {
-        const inEnemyTerritory = blackChariots.filter(c => c.y >= 7).length;
-        if (inEnemyTerritory === 2) blackScore += 160;
-    }
-
-    // 3. 重炮杀势 (两门炮同列重叠攻将)
-    if (redCannons.length === 2 && redCannons[0].x === redCannons[1].x && redCannons[0].x === blackKingPos.x) {
-        redScore += 160;
-    }
-    if (blackCannons.length === 2 && blackCannons[0].x === blackCannons[1].x && blackCannons[0].x === redKingPos.x) {
-        blackScore += 160;
-    }
-
-    // 4. 马后炮战术协同 (炮在己方马身后瞄准敌宫)
-    for (const h of redHorses) {
-        if (h.y <= 3) {
-            for (const c of redCannons) {
-                if (c.x === h.x && c.y > h.y && c.y <= 5) {
-                    redScore += 130; // 红方马后炮成型
-                }
-            }
-        }
-    }
-    for (const h of blackHorses) {
-        if (h.y >= 6) {
-            for (const c of blackCannons) {
-                if (c.x === h.x && c.y < h.y && c.y >= 4) {
-                    blackScore += 130; // 黑方马后炮成型
-                }
-            }
-        }
-    }
-
-    // 5. 防守体系健全度与破阵危机
-    // 士象全
-    if (redAdvisors === 2 && redElephants === 2) redScore += 55;
-    if (blackAdvisors === 2 && blackElephants === 2) blackScore += 55;
-
-    // 缺象怕炮，缺士怕车马
-    if (redAdvisors === 0) {
-        redScore -= 140;
-        if (blackChariots.length > 0 || blackHorses.length > 0) redScore -= 60;
-    }
-    if (blackAdvisors === 0) {
-        blackScore -= 140;
-        if (redChariots.length > 0 || redHorses.length > 0) blackScore -= 60;
-    }
-    if (redElephants === 0) {
-        redScore -= 100;
-        if (blackCannons.length > 0) redScore -= 50;
-    }
-    if (blackElephants === 0) {
-        blackScore -= 100;
-        if (redCannons.length > 0) blackScore -= 50;
-    }
-
-    // 老将偏居九宫边缘且无士护卫
-    if (redKingPos.x !== 4 && redAdvisors <= 1) redScore -= 60;
-    if (blackKingPos.x !== 4 && blackAdvisors <= 1) blackScore -= 60;
-
-    // 将军状态评估
-    if (isKingInDanger(board, Color.RED)) redScore -= 80;
-    if (isKingInDanger(board, Color.BLACK)) blackScore -= 80;
-
-    const turnBonus = 12;
-    return turn === Color.RED 
-        ? (redScore - blackScore + turnBonus) 
-        : (blackScore - redScore + turnBonus);
-};
-
-// ================= 走法生成与启发式排序 (MVV-LVA + Checks + Killers + Counter + History) =================
-export interface ScoredMove {
-    move: Move;
-    score: number;
+// ================= 棋盘状态封装（零分配快速搜索核心） =================
+interface FastPosition {
+  sq: Int8Array; // 90 格
+  kingSq: Int32Array; // [redKingSq, blackKingSq]
+  hashHi: number;
+  hashLo: number;
+  repHi: Uint32Array;
+  repLo: Uint32Array;
+  repLen: number;
 }
 
-// 静态交换评估 (SEE) 快速近似：判断吃子是否为有利/等价吃子，还是冒进送吃
-const isWinningOrEqualCapture = (
-    board: BoardState,
-    move: Move,
-    attacker: Piece,
-    victim: Piece
-): boolean => {
-    const attackerVal = PIECE_VALUES[attacker.type];
-    const victimVal = PIECE_VALUES[victim.type];
-    
-    // 如果目标价值大于等于攻击者（如小卒吃大车、车吃车），绝对合算
-    if (victimVal >= attackerVal) return true;
-
-    // 如果目标价值低于攻击者（如大车吃小卒/马），检查目标落子点是否有敌方保护
-    const enemyColor = victim.color;
-    board[move.to.y][move.to.x] = attacker;
-    board[move.from.y][move.from.x] = null;
-    const isDefended = isSquareAttacked(board, move.to.x, move.to.y, enemyColor);
-    board[move.from.y][move.from.x] = attacker;
-    board[move.to.y][move.to.x] = victim;
-
-    if (!isDefended) return true; // 无保护纯免费吃子
-
-    // 如果有保护且价值损失较大，归类为不利吃子 (SEE < 0)
-    return victimVal >= attackerVal - 50;
+const pieceToCode = (p: Piece): number => {
+  const side = p.color === Color.RED ? SIDE_RED : SIDE_BLACK;
+  let pt = PT_EMPTY;
+  switch (p.type) {
+    case PieceType.GENERAL: pt = PT_GENERAL; break;
+    case PieceType.ADVISOR: pt = PT_ADVISOR; break;
+    case PieceType.ELEPHANT: pt = PT_ELEPHANT; break;
+    case PieceType.HORSE: pt = PT_HORSE; break;
+    case PieceType.CHARIOT: pt = PT_CHARIOT; break;
+    case PieceType.CANNON: pt = PT_CANNON; break;
+    case PieceType.SOLDIER: pt = PT_SOLDIER; break;
+  }
+  return makeCode(side, pt);
 };
+
+const boardToFastPos = (board: BoardState, turn: Color): FastPosition => {
+  const sq = new Int8Array(BOARD_LEN);
+  const kingSq = new Int32Array([-1, -1]);
+  let hashHi = 0;
+  let hashLo = 0;
+
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const p = board[y][x];
+      if (!p) continue;
+      const idx = y * 9 + x;
+      const code = pieceToCode(p);
+      sq[idx] = code;
+      if (codeType(code) === PT_GENERAL) {
+        kingSq[codeSide(code)] = idx;
+      }
+      const zIdx = (idx << 4) | code;
+      hashHi = (hashHi ^ ZOBRIST_HI[zIdx]) >>> 0;
+      hashLo = (hashLo ^ ZOBRIST_LO[zIdx]) >>> 0;
+    }
+  }
+
+  if (turn === Color.BLACK) {
+    hashHi = (hashHi ^ ZOBRIST_SIDE_HI) >>> 0;
+    hashLo = (hashLo ^ ZOBRIST_SIDE_LO) >>> 0;
+  }
+
+  return {
+    sq,
+    kingSq,
+    hashHi,
+    hashLo,
+    repHi: new Uint32Array(256),
+    repLo: new Uint32Array(256),
+    repLen: 0,
+  };
+};
+
+// 从简化 FEN 字符串或标准 FEN 算双 32 位哈希（供重复局面识别）
+const computeFenHash = (fen: string): [number, number] => {
+  const [boardPart, turnPart] = fen.trim().split(/\s+/);
+  const rows = boardPart.split('/');
+  let hi = 0;
+  let lo = 0;
+  for (let y = 0; y < Math.min(ROWS, rows.length); y++) {
+    let x = 0;
+    for (const ch of rows[y]) {
+      if (ch >= '1' && ch <= '9') {
+        x += parseInt(ch, 10);
+      } else {
+        const lower = ch.toLowerCase();
+        const side = ch === ch.toUpperCase() ? SIDE_RED : SIDE_BLACK;
+        let pt = PT_EMPTY;
+        if (lower === 'k') pt = PT_GENERAL;
+        else if (lower === 'a') pt = PT_ADVISOR;
+        else if (lower === 'b') pt = PT_ELEPHANT;
+        else if (lower === 'n') pt = PT_HORSE;
+        else if (lower === 'r') pt = PT_CHARIOT;
+        else if (lower === 'c') pt = PT_CANNON;
+        else if (lower === 'p') pt = PT_SOLDIER;
+        if (pt !== PT_EMPTY && x < COLS) {
+          const zIdx = ((y * 9 + x) << 4) | makeCode(side, pt);
+          hi = (hi ^ ZOBRIST_HI[zIdx]) >>> 0;
+          lo = (lo ^ ZOBRIST_LO[zIdx]) >>> 0;
+        }
+        x++;
+      }
+    }
+  }
+  if (turnPart === 'b') {
+    hi = (hi ^ ZOBRIST_SIDE_HI) >>> 0;
+    lo = (lo ^ ZOBRIST_SIDE_LO) >>> 0;
+  }
+  return [hi, lo];
+};
+
+// ================= 极速受攻击与将军检测 =================
+const isSquareAttackedFast = (sq: Int8Array, targetIdx: number, attackerSide: number): boolean => {
+  const tx = targetIdx % 9;
+  const ty = (targetIdx / 9) | 0;
+
+  // 1. 直线射线：车、将(照面)、炮
+  for (let d = 0; d < 4; d++) {
+    const dx = ORTHO_DIRS[d][0];
+    const dy = ORTHO_DIRS[d][1];
+    const isVert = d < 2;
+    let cx = tx + dx;
+    let cy = ty + dy;
+    let screenFound = false;
+
+    while (cx >= 0 && cx < 9 && cy >= 0 && cy < 10) {
+      const p = sq[cy * 9 + cx];
+      if (p !== 0) {
+        if (!screenFound) {
+          screenFound = true;
+          if (codeSide(p) === attackerSide) {
+            const pt = codeType(p);
+            if (pt === PT_CHARIOT) return true;
+            if (isVert && pt === PT_GENERAL) return true;
+          }
+        } else {
+          if (codeSide(p) === attackerSide && codeType(p) === PT_CANNON) {
+            return true;
+          }
+          break;
+        }
+      }
+      cx += dx;
+      cy += dy;
+    }
+  }
+
+  // 2. 敌马
+  for (let i = 0; i < 8; i++) {
+    const s = HORSE_ATTACK_CHECKS[i];
+    const hx = tx + s.hx;
+    const hy = ty + s.hy;
+    if (hx >= 0 && hx < 9 && hy >= 0 && hy < 10) {
+      const hp = sq[hy * 9 + hx];
+      if (hp !== 0 && codeSide(hp) === attackerSide && codeType(hp) === PT_HORSE) {
+        if (sq[(ty + s.ly) * 9 + (tx + s.lx)] === 0) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 3. 敌兵/卒
+  if (attackerSide === SIDE_RED) {
+    if (ty + 1 < 10) {
+      const p = sq[(ty + 1) * 9 + tx];
+      if (p === makeCode(SIDE_RED, PT_SOLDIER)) return true;
+    }
+    if (ty <= 4) {
+      if (tx > 0 && sq[ty * 9 + tx - 1] === makeCode(SIDE_RED, PT_SOLDIER)) return true;
+      if (tx < 8 && sq[ty * 9 + tx + 1] === makeCode(SIDE_RED, PT_SOLDIER)) return true;
+    }
+  } else {
+    if (ty - 1 >= 0) {
+      const p = sq[(ty - 1) * 9 + tx];
+      if (p === makeCode(SIDE_BLACK, PT_SOLDIER)) return true;
+    }
+    if (ty >= 5) {
+      if (tx > 0 && sq[ty * 9 + tx - 1] === makeCode(SIDE_BLACK, PT_SOLDIER)) return true;
+      if (tx < 8 && sq[ty * 9 + tx + 1] === makeCode(SIDE_BLACK, PT_SOLDIER)) return true;
+    }
+  }
+
+  return false;
+};
+
+const isKingInCheckFast = (pos: FastPosition, side: number): boolean => {
+  const kSq = pos.kingSq[side];
+  if (kSq < 0) return true;
+  return isSquareAttackedFast(pos.sq, kSq, side ^ 1);
+};
+
+// ================= 完整静态交换评估 (SEE - Static Exchange Evaluation) =================
+// 计算在 targetIdx 发起吃子后的最终净得子收益 (支持多步连环互吃、炮隔山翻打与 X 光透视)
+const seeRemovedSq = new Int32Array(24);
+const seeRemovedPiece = new Int8Array(24);
+
+const findLeastValuableAttacker = (
+  sq: Int8Array,
+  tx: number,
+  ty: number,
+  side: number
+): { fromSq: number; pt: number } | null => {
+  const targetIdx = ty * 9 + tx;
+
+  // 1. 兵/卒 (价值最低 100)
+  const soldierCode = makeCode(side, PT_SOLDIER);
+  if (side === SIDE_RED) {
+    if (ty + 1 < 10 && sq[(ty + 1) * 9 + tx] === soldierCode) return { fromSq: (ty + 1) * 9 + tx, pt: PT_SOLDIER };
+    if (ty <= 4) {
+      if (tx > 0 && sq[targetIdx - 1] === soldierCode) return { fromSq: targetIdx - 1, pt: PT_SOLDIER };
+      if (tx < 8 && sq[targetIdx + 1] === soldierCode) return { fromSq: targetIdx + 1, pt: PT_SOLDIER };
+    }
+  } else {
+    if (ty - 1 >= 0 && sq[(ty - 1) * 9 + tx] === soldierCode) return { fromSq: (ty - 1) * 9 + tx, pt: PT_SOLDIER };
+    if (ty >= 5) {
+      if (tx > 0 && sq[targetIdx - 1] === soldierCode) return { fromSq: targetIdx - 1, pt: PT_SOLDIER };
+      if (tx < 8 && sq[targetIdx + 1] === soldierCode) return { fromSq: targetIdx + 1, pt: PT_SOLDIER };
+    }
+  }
+
+  // 2. 士/仕 / 相/象 (仅当目标格在本方半场或九宫内时可能回防吃子)
+  const palYMin = side === SIDE_RED ? 7 : 0;
+  const palYMax = side === SIDE_RED ? 9 : 2;
+  if (tx >= 3 && tx <= 5 && ty >= palYMin && ty <= palYMax) {
+    const advCode = makeCode(side, PT_ADVISOR);
+    for (let i = 0; i < 4; i++) {
+      const ax = tx + ADVISOR_STEPS[i][0];
+      const ay = ty + ADVISOR_STEPS[i][1];
+      if (ax >= 3 && ax <= 5 && ay >= palYMin && ay <= palYMax) {
+        const aSq = ay * 9 + ax;
+        if (sq[aSq] === advCode) return { fromSq: aSq, pt: PT_ADVISOR };
+      }
+    }
+  }
+
+  const ownYMin = side === SIDE_RED ? 5 : 0;
+  const ownYMax = side === SIDE_RED ? 9 : 4;
+  if (ty >= ownYMin && ty <= ownYMax) {
+    const eleCode = makeCode(side, PT_ELEPHANT);
+    for (let i = 0; i < 4; i++) {
+      const s = ELEPHANT_STEPS[i];
+      const bx = tx + s.dx;
+      const by = ty + s.dy;
+      if (bx >= 0 && bx < 9 && by >= ownYMin && by <= ownYMax) {
+        const bSq = by * 9 + bx;
+        if (sq[bSq] === eleCode && sq[(ty + s.ey) * 9 + (tx + s.ex)] === 0) {
+          return { fromSq: bSq, pt: PT_ELEPHANT };
+        }
+      }
+    }
+  }
+
+  // 3. 马 (价值 430)
+  const horseCode = makeCode(side, PT_HORSE);
+  for (let i = 0; i < 8; i++) {
+    const s = HORSE_ATTACK_CHECKS[i];
+    const hx = tx + s.hx;
+    const hy = ty + s.hy;
+    if (hx >= 0 && hx < 9 && hy >= 0 && hy < 10) {
+      const hSq = hy * 9 + hx;
+      if (sq[hSq] === horseCode && sq[(ty + s.ly) * 9 + (tx + s.lx)] === 0) {
+        return { fromSq: hSq, pt: PT_HORSE };
+      }
+    }
+  }
+
+  // 4. 炮 (价值 460) 与 5. 车 (价值 1000) 及 6. 将/帅 (照面/贴身)
+  let rookSq = -1;
+  let kingSqHit = -1;
+  for (let d = 0; d < 4; d++) {
+    const dx = ORTHO_DIRS[d][0];
+    const dy = ORTHO_DIRS[d][1];
+    let cx = tx + dx;
+    let cy = ty + dy;
+    let screenFound = false;
+    let step = 1;
+
+    while (cx >= 0 && cx < 9 && cy >= 0 && cy < 10) {
+      const idx = cy * 9 + cx;
+      const p = sq[idx];
+      if (p !== 0) {
+        if (!screenFound) {
+          screenFound = true;
+          if (codeSide(p) === side) {
+            const pt = codeType(p);
+            if (pt === PT_CHARIOT && rookSq === -1) {
+              rookSq = idx;
+            } else if (pt === PT_GENERAL) {
+              // 贴身吃子或纵向飞将
+              if (step === 1 && tx >= 3 && tx <= 5 && ty >= palYMin && ty <= palYMax) {
+                kingSqHit = idx;
+              } else if (d < 2) {
+                kingSqHit = idx;
+              }
+            }
+          }
+        } else {
+          if (codeSide(p) === side && codeType(p) === PT_CANNON) {
+            return { fromSq: idx, pt: PT_CANNON };
+          }
+          break;
+        }
+      }
+      cx += dx;
+      cy += dy;
+      step++;
+    }
+  }
+
+  if (rookSq !== -1) return { fromSq: rookSq, pt: PT_CHARIOT };
+  if (kingSqHit !== -1) return { fromSq: kingSqHit, pt: PT_GENERAL };
+
+  return null;
+};
+
+const see = (sq: Int8Array, from: number, to: number): number => {
+  const victim = sq[to];
+  if (victim === 0) return 0;
+  const attacker = sq[from];
+  if (attacker === 0) return 0;
+
+  const gain = new Int32Array(24);
+  let d = 0;
+  let side = codeSide(attacker);
+  let currentPiecePt = codeType(attacker);
+
+  gain[0] = SEE_VAL[codeType(victim)];
+
+  // 临时移除起手子（落点仍保持占格作为炮架/阻挡），记录以便恢复
+  let removedCount = 0;
+  seeRemovedSq[removedCount] = from;
+  seeRemovedPiece[removedCount] = attacker;
+  removedCount++;
+  sq[from] = 0;
+
+  const tx = to % 9;
+  const ty = (to / 9) | 0;
+
+  while (d < 20) {
+    d++;
+    side ^= 1;
+    gain[d] = SEE_VAL[currentPiecePt] - gain[d - 1];
+    if (Math.max(-gain[d - 1], gain[d]) < 0) break;
+
+    const nextAtt = findLeastValuableAttacker(sq, tx, ty, side);
+    if (!nextAtt) break;
+
+    seeRemovedSq[removedCount] = nextAtt.fromSq;
+    seeRemovedPiece[removedCount] = sq[nextAtt.fromSq];
+    removedCount++;
+    sq[nextAtt.fromSq] = 0;
+    currentPiecePt = nextAtt.pt;
+  }
+
+  // 恢复所有被临时移除的子力
+  for (let i = removedCount - 1; i >= 0; i--) {
+    sq[seeRemovedSq[i]] = seeRemovedPiece[i];
+  }
+
+  while (--d > 0) {
+    gain[d - 1] = -Math.max(-gain[d - 1], gain[d]);
+  }
+  return gain[0];
+};
+
+// ================= 高速伪合法走法生成 (零分配) =================
+const generatePseudoMoves = (pos: FastPosition, side: number, ply: number, capturesOnly: boolean): number => {
+  const sq = pos.sq;
+  const list = moveStack[ply];
+  let count = 0;
+
+  const palYMin = side === SIDE_RED ? 7 : 0;
+  const palYMax = side === SIDE_RED ? 9 : 2;
+  const ownYMin = side === SIDE_RED ? 5 : 0;
+  const ownYMax = side === SIDE_RED ? 9 : 4;
+
+  for (let from = 0; from < BOARD_LEN; from++) {
+    const p = sq[from];
+    if (p === 0 || codeSide(p) !== side) continue;
+
+    const fx = from % 9;
+    const fy = (from / 9) | 0;
+    const pt = codeType(p);
+
+    switch (pt) {
+      case PT_CHARIOT: {
+        for (let d = 0; d < 4; d++) {
+          const dx = ORTHO_DIRS[d][0];
+          const dy = ORTHO_DIRS[d][1];
+          let nx = fx + dx;
+          let ny = fy + dy;
+          while (nx >= 0 && nx < 9 && ny >= 0 && ny < 10) {
+            const to = ny * 9 + nx;
+            const target = sq[to];
+            if (target === 0) {
+              if (!capturesOnly) list[count++] = encodeMove(from, to);
+            } else {
+              if (codeSide(target) !== side) {
+                list[count++] = encodeMove(from, to);
+              }
+              break;
+            }
+            nx += dx;
+            ny += dy;
+          }
+        }
+        break;
+      }
+
+      case PT_CANNON: {
+        for (let d = 0; d < 4; d++) {
+          const dx = ORTHO_DIRS[d][0];
+          const dy = ORTHO_DIRS[d][1];
+          let nx = fx + dx;
+          let ny = fy + dy;
+          let screen = false;
+          while (nx >= 0 && nx < 9 && ny >= 0 && ny < 10) {
+            const to = ny * 9 + nx;
+            const target = sq[to];
+            if (!screen) {
+              if (target === 0) {
+                if (!capturesOnly) list[count++] = encodeMove(from, to);
+              } else {
+                screen = true;
+              }
+            } else {
+              if (target !== 0) {
+                if (codeSide(target) !== side) {
+                  list[count++] = encodeMove(from, to);
+                }
+                break;
+              }
+            }
+            nx += dx;
+            ny += dy;
+          }
+        }
+        break;
+      }
+
+      case PT_HORSE: {
+        for (let i = 0; i < 8; i++) {
+          const s = HORSE_STEPS[i];
+          const nx = fx + s.dx;
+          const ny = fy + s.dy;
+          if (nx >= 0 && nx < 9 && ny >= 0 && ny < 10) {
+            if (sq[(fy + s.ly) * 9 + (fx + s.lx)] === 0) {
+              const to = ny * 9 + nx;
+              const target = sq[to];
+              if (target === 0) {
+                if (!capturesOnly) list[count++] = encodeMove(from, to);
+              } else if (codeSide(target) !== side) {
+                list[count++] = encodeMove(from, to);
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      case PT_SOLDIER: {
+        const fwdY = side === SIDE_RED ? fy - 1 : fy + 1;
+        if (fwdY >= 0 && fwdY < 10) {
+          const to = fwdY * 9 + fx;
+          const target = sq[to];
+          if (target === 0) {
+            if (!capturesOnly) list[count++] = encodeMove(from, to);
+          } else if (codeSide(target) !== side) {
+            list[count++] = encodeMove(from, to);
+          }
+        }
+        const crossed = side === SIDE_RED ? fy <= 4 : fy >= 5;
+        if (crossed) {
+          if (fx > 0) {
+            const to = from - 1;
+            const target = sq[to];
+            if (target === 0) {
+              if (!capturesOnly) list[count++] = encodeMove(from, to);
+            } else if (codeSide(target) !== side) {
+              list[count++] = encodeMove(from, to);
+            }
+          }
+          if (fx < 8) {
+            const to = from + 1;
+            const target = sq[to];
+            if (target === 0) {
+              if (!capturesOnly) list[count++] = encodeMove(from, to);
+            } else if (codeSide(target) !== side) {
+              list[count++] = encodeMove(from, to);
+            }
+          }
+        }
+        break;
+      }
+
+      case PT_ELEPHANT: {
+        for (let i = 0; i < 4; i++) {
+          const s = ELEPHANT_STEPS[i];
+          const nx = fx + s.dx;
+          const ny = fy + s.dy;
+          if (nx >= 0 && nx < 9 && ny >= ownYMin && ny <= ownYMax) {
+            if (sq[(fy + s.ey) * 9 + (fx + s.ex)] === 0) {
+              const to = ny * 9 + nx;
+              const target = sq[to];
+              if (target === 0) {
+                if (!capturesOnly) list[count++] = encodeMove(from, to);
+              } else if (codeSide(target) !== side) {
+                list[count++] = encodeMove(from, to);
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      case PT_ADVISOR: {
+        for (let i = 0; i < 4; i++) {
+          const nx = fx + ADVISOR_STEPS[i][0];
+          const ny = fy + ADVISOR_STEPS[i][1];
+          if (nx >= 3 && nx <= 5 && ny >= palYMin && ny <= palYMax) {
+            const to = ny * 9 + nx;
+            const target = sq[to];
+            if (target === 0) {
+              if (!capturesOnly) list[count++] = encodeMove(from, to);
+            } else if (codeSide(target) !== side) {
+              list[count++] = encodeMove(from, to);
+            }
+          }
+        }
+        break;
+      }
+
+      case PT_GENERAL: {
+        for (let d = 0; d < 4; d++) {
+          const nx = fx + ORTHO_DIRS[d][0];
+          const ny = fy + ORTHO_DIRS[d][1];
+          if (nx >= 3 && nx <= 5 && ny >= palYMin && ny <= palYMax) {
+            const to = ny * 9 + nx;
+            const target = sq[to];
+            if (target === 0) {
+              if (!capturesOnly) list[count++] = encodeMove(from, to);
+            } else if (codeSide(target) !== side) {
+              list[count++] = encodeMove(from, to);
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return count;
+};
+
+// 对走法列表打分以做增量挑选排序（MVV-LVA + SEE + TT + Killer + Counter + History）
+const scoreMoves = (
+  pos: FastPosition,
+  ply: number,
+  count: number,
+  ttBestMove: number,
+  prevMove: number
+) => {
+  const sq = pos.sq;
+  const list = moveStack[ply];
+  const scores = scoreStack[ply];
+  const k1 = ply < MAX_PLY ? killer1[ply] : 0;
+  const k2 = ply < MAX_PLY ? killer2[ply] : 0;
+  const counter = prevMove > 0 ? counterMovesFlat[moveFrom(prevMove) * BOARD_LEN + moveTo(prevMove)] : 0;
+
+  for (let i = 0; i < count; i++) {
+    const m = list[i];
+    if (m === ttBestMove) {
+      scores[i] = 10000000;
+      continue;
+    }
+
+    const from = moveFrom(m);
+    const to = moveTo(m);
+    const captured = sq[to];
+
+    if (captured !== 0) {
+      const att = sq[from];
+      const seeScore = see(sq, from, to);
+      if (seeScore >= 0) {
+        scores[i] = 2000000 + SEE_VAL[codeType(captured)] * 16 - SEE_VAL[codeType(att)] + seeScore;
+      } else {
+        // 亏损吃子放到安静棋之后
+        scores[i] = -500000 + seeScore;
+      }
+    } else if (m === k1) {
+      scores[i] = 900000;
+    } else if (m === k2) {
+      scores[i] = 800000;
+    } else if (m === counter) {
+      scores[i] = 700000;
+    } else {
+      scores[i] = historyFlat[from * BOARD_LEN + to];
+    }
+  }
+};
+
+const pickBestMove = (ply: number, startIdx: number, count: number): number => {
+  const list = moveStack[ply];
+  const scores = scoreStack[ply];
+  let bestIdx = startIdx;
+  let bestScore = scores[startIdx];
+  for (let i = startIdx + 1; i < count; i++) {
+    if (scores[i] > bestScore) {
+      bestScore = scores[i];
+      bestIdx = i;
+    }
+  }
+  if (bestIdx !== startIdx) {
+    const tmpM = list[startIdx];
+    list[startIdx] = list[bestIdx];
+    list[bestIdx] = tmpM;
+
+    const tmpS = scores[startIdx];
+    scores[startIdx] = scores[bestIdx];
+    scores[bestIdx] = tmpS;
+  }
+  return list[startIdx];
+};
+
+// ================= 移动执行与回退 =================
+const makeMoveFast = (pos: FastPosition, move: number): number => {
+  const from = moveFrom(move);
+  const to = moveTo(move);
+  const moving = pos.sq[from];
+  const captured = pos.sq[to];
+
+  pos.repHi[pos.repLen] = pos.hashHi;
+  pos.repLo[pos.repLen] = pos.hashLo;
+  pos.repLen++;
+
+  const zFrom = (from << 4) | moving;
+  const zTo = (to << 4) | moving;
+  pos.hashHi = (pos.hashHi ^ ZOBRIST_HI[zFrom] ^ ZOBRIST_HI[zTo]) >>> 0;
+  pos.hashLo = (pos.hashLo ^ ZOBRIST_LO[zFrom] ^ ZOBRIST_LO[zTo]) >>> 0;
+
+  if (captured !== 0) {
+    const zCap = (to << 4) | captured;
+    pos.hashHi = (pos.hashHi ^ ZOBRIST_HI[zCap]) >>> 0;
+    pos.hashLo = (pos.hashLo ^ ZOBRIST_LO[zCap]) >>> 0;
+    if (codeType(captured) === PT_GENERAL) {
+      pos.kingSq[codeSide(captured)] = -1;
+    }
+  }
+
+  pos.hashHi = (pos.hashHi ^ ZOBRIST_SIDE_HI) >>> 0;
+  pos.hashLo = (pos.hashLo ^ ZOBRIST_SIDE_LO) >>> 0;
+
+  pos.sq[to] = moving;
+  pos.sq[from] = 0;
+
+  if (codeType(moving) === PT_GENERAL) {
+    pos.kingSq[codeSide(moving)] = to;
+  }
+
+  return captured;
+};
+
+const unmakeMoveFast = (pos: FastPosition, move: number, captured: number, prevKingSqBackup?: number) => {
+  const from = moveFrom(move);
+  const to = moveTo(move);
+  const moving = pos.sq[to];
+
+  pos.sq[from] = moving;
+  pos.sq[to] = captured;
+
+  if (codeType(moving) === PT_GENERAL) {
+    pos.kingSq[codeSide(moving)] = from;
+  }
+  if (captured !== 0 && codeType(captured) === PT_GENERAL) {
+    pos.kingSq[codeSide(captured)] = prevKingSqBackup !== undefined ? prevKingSqBackup : to;
+  }
+
+  pos.repLen--;
+  pos.hashHi = pos.repHi[pos.repLen];
+  pos.hashLo = pos.repLo[pos.repLen];
+};
+
+// 预分配 eval 缓冲区（单线程无竞争，实现完全零堆分配）
+const evalRooksBuf = [new Int32Array(4), new Int32Array(4)];
+const evalRooksLen = new Int32Array(2);
+const evalHorsesBuf = [new Int32Array(4), new Int32Array(4)];
+const evalHorsesLen = new Int32Array(2);
+const evalCannonsBuf = [new Int32Array(4), new Int32Array(4)];
+const evalCannonsLen = new Int32Array(2);
+const evalMajorsBuf = [new Int32Array(12), new Int32Array(12)];
+const evalMajorsLen = new Int32Array(2);
+
+// ================= 宗师级分阶段静态评估 (Tapered Eval + 机动度 + 牵制/悬子 + 九宫危险区) =================
+const evaluateFast = (pos: FastPosition, sideToMove: number): number => {
+  const sq = pos.sq;
+
+  let mgRed = 0, egRed = 0;
+  let mgBlack = 0, egBlack = 0;
+  let redMajorsWeight = 0; // 车=4, 马/炮=2 -> max 16
+  let blackMajorsWeight = 0;
+
+  let redAdvisors = 0, blackAdvisors = 0;
+  let redElephants = 0, blackElephants = 0;
+
+  evalRooksLen[0] = 0; evalRooksLen[1] = 0;
+  evalHorsesLen[0] = 0; evalHorsesLen[1] = 0;
+  evalCannonsLen[0] = 0; evalCannonsLen[1] = 0;
+  evalMajorsLen[0] = 0; evalMajorsLen[1] = 0;
+
+  // 记录某列兵/卒分布（位掩码用于车通头路检测）
+  let redPawnFiles = 0;
+  let blackPawnFiles = 0;
+
+  for (let i = 0; i < BOARD_LEN; i++) {
+    const p = sq[i];
+    if (p === 0) continue;
+
+    const s = codeSide(p);
+    const pt = codeType(p);
+    const x = i % 9;
+    const y = (i / 9) | 0;
+    const pstIdx = s === SIDE_RED ? i : (9 - y) * 9 + x;
+
+    let mg = MG_VAL[pt];
+    let eg = EG_VAL[pt];
+
+    switch (pt) {
+      case PT_SOLDIER: {
+        mg += PAWN_MG_PST[pstIdx];
+        eg += PAWN_EG_PST[pstIdx];
+        if (s === SIDE_RED) {
+          redPawnFiles |= 1 << x;
+          if (y <= 4) {
+            mg += 105;
+            eg += 145;
+            if (x >= 3 && x <= 5) { mg += 35; eg += 50; }
+            if (y <= 2) { mg += 55; eg += 80; }
+            if (y <= 1 && x >= 3 && x <= 5) { mg += 75; eg += 110; }
+            if (y === 0) { mg -= 45; eg -= 55; }
+          }
+        } else {
+          blackPawnFiles |= 1 << x;
+          if (y >= 5) {
+            mg += 105;
+            eg += 145;
+            if (x >= 3 && x <= 5) { mg += 35; eg += 50; }
+            if (y >= 7) { mg += 55; eg += 80; }
+            if (y >= 8 && x >= 3 && x <= 5) { mg += 75; eg += 110; }
+            if (y === 9) { mg -= 45; eg -= 55; }
+          }
+        }
+        break;
+      }
+      case PT_CHARIOT: {
+        mg += ROOK_MG_PST[pstIdx];
+        eg += ROOK_EG_PST[pstIdx];
+        evalRooksBuf[s][evalRooksLen[s]++] = i;
+        evalMajorsBuf[s][evalMajorsLen[s]++] = i;
+        if (s === SIDE_RED) redMajorsWeight += 4;
+        else blackMajorsWeight += 4;
+        break;
+      }
+      case PT_HORSE: {
+        mg += HORSE_MG_PST[pstIdx];
+        eg += HORSE_EG_PST[pstIdx];
+        evalHorsesBuf[s][evalHorsesLen[s]++] = i;
+        evalMajorsBuf[s][evalMajorsLen[s]++] = i;
+        if (s === SIDE_RED) redMajorsWeight += 2;
+        else blackMajorsWeight += 2;
+        break;
+      }
+      case PT_CANNON: {
+        mg += CANNON_MG_PST[pstIdx];
+        eg += CANNON_EG_PST[pstIdx];
+        evalCannonsBuf[s][evalCannonsLen[s]++] = i;
+        evalMajorsBuf[s][evalMajorsLen[s]++] = i;
+        if (s === SIDE_RED) redMajorsWeight += 2;
+        else blackMajorsWeight += 2;
+        break;
+      }
+      case PT_ADVISOR: {
+        mg += ADVISOR_PST[pstIdx];
+        eg += ADVISOR_PST[pstIdx];
+        if (s === SIDE_RED) redAdvisors++; else blackAdvisors++;
+        break;
+      }
+      case PT_ELEPHANT: {
+        mg += ELEPHANT_PST[pstIdx];
+        eg += ELEPHANT_PST[pstIdx];
+        if (s === SIDE_RED) redElephants++; else blackElephants++;
+        break;
+      }
+      case PT_GENERAL: {
+        if (x === 4) { mg += 14; eg += 8; }
+        break;
+      }
+    }
+
+    if (s === SIDE_RED) {
+      mgRed += mg;
+      egRed += eg;
+    } else {
+      mgBlack += mg;
+      egBlack += eg;
+    }
+  }
+
+  // 红黑老将坐标
+  const rKSq = pos.kingSq[SIDE_RED];
+  const bKSq = pos.kingSq[SIDE_BLACK];
+  const rKX = rKSq >= 0 ? rKSq % 9 : 4;
+  const rKY = rKSq >= 0 ? (rKSq / 9) | 0 : 9;
+  const bKX = bKSq >= 0 ? bKSq % 9 : 4;
+  const bKY = bKSq >= 0 ? (bKSq / 9) | 0 : 0;
+
+  // 九宫防御完整度 & 将安全基础评估
+  if (redAdvisors === 2 && redElephants === 2) { mgRed += 65; egRed += 50; }
+  if (blackAdvisors === 2 && blackElephants === 2) { mgBlack += 65; egBlack += 50; }
+
+  let redKingAttackUnits = 0;
+  let blackKingAttackUnits = 0;
+
+  // 评估车：机动性、死车惩罚、占肋/巡河/下二道、通头路、九宫压迫
+  const evalRooks = (rooks: Int32Array, rooksCount: number, s: number) => {
+    const enemySide = s ^ 1;
+    const eKX = s === SIDE_RED ? bKX : rKX;
+    const eKY = s === SIDE_RED ? bKY : rKY;
+    const myPawnMask = s === SIDE_RED ? redPawnFiles : blackPawnFiles;
+    const enPawnMask = s === SIDE_RED ? blackPawnFiles : redPawnFiles;
+    let mgBonus = 0;
+    let egBonus = 0;
+    let attackUnits = 0;
+    let deepCount = 0;
+
+    for (let idx = 0; idx < rooksCount; idx++) {
+      const sqIdx = rooks[idx];
+      const x = sqIdx % 9;
+      const y = (sqIdx / 9) | 0;
+
+      // 机动度扫描
+      let mobility = 0;
+      let attacksPalace = false;
+      for (let d = 0; d < 4; d++) {
+        const dx = ORTHO_DIRS[d][0];
+        const dy = ORTHO_DIRS[d][1];
+        let nx = x + dx;
+        let ny = y + dy;
+        while (nx >= 0 && nx < 9 && ny >= 0 && ny < 10) {
+          const t = sq[ny * 9 + nx];
+          if (t === 0) {
+            mobility++;
+            if (nx >= 3 && nx <= 5 && (s === SIDE_RED ? ny <= 2 : ny >= 7)) {
+              attacksPalace = true;
+            }
+          } else {
+            if (codeSide(t) === enemySide) {
+              mobility++;
+              if (nx >= 3 && nx <= 5 && (s === SIDE_RED ? ny <= 2 : ny >= 7)) {
+                attacksPalace = true;
+              }
+            }
+            break;
+          }
+          nx += dx;
+          ny += dy;
+        }
+      }
+
+      mgBonus += mobility * 5;
+      egBonus += mobility * 6;
+      if (mobility <= 3) { mgBonus -= 55; egBonus -= 65; } // 受困暗车惩罚
+
+      // 肋道与要道
+      if (x === 3 || x === 5) { mgBonus += 42; egBonus += 38; }
+      if ((s === SIDE_RED && y <= 2) || (s === SIDE_BLACK && y >= 7)) {
+        deepCount++;
+        mgBonus += 40;
+        egBonus += 45;
+      }
+      if ((s === SIDE_RED && y === 4) || (s === SIDE_BLACK && y === 5)) { mgBonus += 28; egBonus += 24; }
+
+      // 通头/半通头车
+      const hasMyPawn = (myPawnMask & (1 << x)) !== 0;
+      const hasEnPawn = (enPawnMask & (1 << x)) !== 0;
+      if (!hasMyPawn && !hasEnPawn) { mgBonus += 35; egBonus += 32; }
+      else if (!hasMyPawn) { mgBonus += 20; egBonus += 18; }
+
+      if (attacksPalace || x === eKX || y === eKY) {
+        attackUnits += 3;
+      }
+    }
+
+    // 双车错攻杀阵型
+    if (deepCount >= 2) { mgBonus += 170; egBonus += 180; }
+
+    if (s === SIDE_RED) {
+      mgRed += mgBonus;
+      egRed += egBonus;
+      blackKingAttackUnits += attackUnits;
+    } else {
+      mgBlack += mgBonus;
+      egBlack += egBonus;
+      redKingAttackUnits += attackUnits;
+    }
+  };
+
+  // 评估马：活马步数、别马腿惩罚、卧槽/挂角/钓鱼、连环马、过河强点
+  const evalHorses = (horses: Int32Array, horsesCount: number, s: number) => {
+    let mgBonus = 0;
+    let egBonus = 0;
+    let attackUnits = 0;
+
+    for (let idx = 0; idx < horsesCount; idx++) {
+      const sqIdx = horses[idx];
+      const x = sqIdx % 9;
+      const y = (sqIdx / 9) | 0;
+
+      let legalSteps = 0;
+      let forwardSteps = 0;
+      let attacksPalace = false;
+
+      for (let k = 0; k < 8; k++) {
+        const st = HORSE_STEPS[k];
+        const nx = x + st.dx;
+        const ny = y + st.dy;
+        if (nx >= 0 && nx < 9 && ny >= 0 && ny < 10) {
+          if (sq[(y + st.ly) * 9 + (x + st.lx)] === 0) {
+            const t = sq[ny * 9 + nx];
+            if (t === 0 || codeSide(t) !== s) {
+              legalSteps++;
+              if ((s === SIDE_RED && st.dy < 0) || (s === SIDE_BLACK && st.dy > 0)) {
+                forwardSteps++;
+              }
+              if (nx >= 3 && nx <= 5 && (s === SIDE_RED ? ny <= 2 : ny >= 7)) {
+                attacksPalace = true;
+              }
+            }
+          }
+        }
+      }
+
+      mgBonus += legalSteps * 8 + forwardSteps * 6;
+      egBonus += legalSteps * 10 + forwardSteps * 7;
+      if (legalSteps <= 1) { mgBonus -= 55; egBonus -= 65; } // 濒死马
+
+      // 卧槽马 / 挂角马 / 钓鱼马
+      if (s === SIDE_RED) {
+        if (y === 1 && (x === 2 || x === 6)) { mgBonus += 85; egBonus += 90; }
+        if (y === 2 && (x === 3 || x === 5)) { mgBonus += 70; egBonus += 75; }
+        if (y === 2 && (x === 2 || x === 6)) { mgBonus += 62; egBonus += 65; }
+      } else {
+        if (y === 8 && (x === 2 || x === 6)) { mgBonus += 85; egBonus += 90; }
+        if (y === 7 && (x === 3 || x === 5)) { mgBonus += 70; egBonus += 75; }
+        if (y === 7 && (x === 2 || x === 6)) { mgBonus += 62; egBonus += 65; }
+      }
+
+      if (attacksPalace) attackUnits += 2;
+    }
+
+    // 连环马检测
+    if (horsesCount === 2) {
+      const x1 = horses[0] % 9, y1 = (horses[0] / 9) | 0;
+      const x2 = horses[1] % 9, y2 = (horses[1] / 9) | 0;
+      const dx = Math.abs(x1 - x2);
+      const dy = Math.abs(y1 - y2);
+      if ((dx === 1 && dy === 2) || (dx === 2 && dy === 1)) {
+        mgBonus += 50;
+        egBonus += 55;
+      }
+    }
+
+    if (s === SIDE_RED) {
+      mgRed += mgBonus;
+      egRed += egBonus;
+      blackKingAttackUnits += attackUnits;
+    } else {
+      mgBlack += mgBonus;
+      egBlack += egBonus;
+      redKingAttackUnits += attackUnits;
+    }
+  };
+
+  // 评估炮：当头炮、空头炮、沉底炮、重炮、马后炮、隔山打牛瞄将/车
+  const evalCannons = (cannons: Int32Array, cannonsCount: number, horses: Int32Array, horsesCount: number, s: number) => {
+    const enemySide = s ^ 1;
+    const eKX = s === SIDE_RED ? bKX : rKX;
+    const eKY = s === SIDE_RED ? bKY : rKY;
+    let mgBonus = 0;
+    let egBonus = 0;
+    let attackUnits = 0;
+
+    for (let idx = 0; idx < cannonsCount; idx++) {
+      const sqIdx = cannons[idx];
+      const x = sqIdx % 9;
+      const y = (sqIdx / 9) | 0;
+
+      if (x === 4) { mgBonus += 42; egBonus += 25; }
+      if ((s === SIDE_RED && y === 0) || (s === SIDE_BLACK && y === 9)) { mgBonus += 45; egBonus += 35; }
+
+      // 空头炮/中炮瞄将检测
+      if (x === eKX) {
+        let screens = 0;
+        const startY = Math.min(y, eKY) + 1;
+        const endY = Math.max(y, eKY);
+        for (let cy = startY; cy < endY; cy++) {
+          if (sq[cy * 9 + x] !== 0) screens++;
+        }
+        if (screens === 0) {
+          mgBonus += 320; // 空头炮致命
+          egBonus += 220;
+          attackUnits += 3;
+        } else if (screens === 1) {
+          mgBonus += 65;
+          egBonus += 45;
+          attackUnits += 2;
+        }
+      }
+
+      // 横向瞄准敌将（沉底闷杀）
+      if (y === eKY) {
+        let screens = 0;
+        const startX = Math.min(x, eKX) + 1;
+        const endX = Math.max(x, eKX);
+        for (let cx = startX; cx < endX; cx++) {
+          if (sq[y * 9 + cx] !== 0) screens++;
+        }
+        if (screens <= 1) attackUnits += 2;
+      }
+
+      // 马后炮配合
+      for (let hi = 0; hi < horsesCount; hi++) {
+        const hx = horses[hi] % 9;
+        const hy = (horses[hi] / 9) | 0;
+        if (s === SIDE_RED && hy <= 3 && x === hx && y > hy && y <= 5) {
+          mgBonus += 135;
+          egBonus += 120;
+        } else if (s === SIDE_BLACK && hy >= 6 && x === hx && y < hy && y >= 4) {
+          mgBonus += 135;
+          egBonus += 120;
+        }
+      }
+
+      // 炮打大子牵制扫描 (隔一子瞄敌方车马)
+      for (let d = 0; d < 4; d++) {
+        const dx = ORTHO_DIRS[d][0];
+        const dy = ORTHO_DIRS[d][1];
+        let nx = x + dx;
+        let ny = y + dy;
+        let scr = false;
+        while (nx >= 0 && nx < 9 && ny >= 0 && ny < 10) {
+          const t = sq[ny * 9 + nx];
+          if (t !== 0) {
+            if (!scr) {
+              scr = true;
+            } else {
+              if (codeSide(t) === enemySide) {
+                const tPt = codeType(t);
+                if (tPt === PT_CHARIOT) { mgBonus += 30; egBonus += 24; }
+                else if (tPt === PT_HORSE || tPt === PT_CANNON) { mgBonus += 14; egBonus += 10; }
+              }
+              break;
+            }
+          }
+          nx += dx;
+          ny += dy;
+        }
+      }
+    }
+
+    // 重炮检测
+    if (cannonsCount === 2) {
+      const c1x = cannons[0] % 9;
+      const c2x = cannons[1] % 9;
+      if (c1x === c2x && c1x === eKX) {
+        mgBonus += 170;
+        egBonus += 130;
+      }
+    }
+
+    if (s === SIDE_RED) {
+      mgRed += mgBonus;
+      egRed += egBonus;
+      blackKingAttackUnits += attackUnits;
+    } else {
+      mgBlack += mgBonus;
+      egBlack += egBonus;
+      redKingAttackUnits += attackUnits;
+    }
+  };
+
+  evalRooks(evalRooksBuf[SIDE_RED], evalRooksLen[SIDE_RED], SIDE_RED);
+  evalRooks(evalRooksBuf[SIDE_BLACK], evalRooksLen[SIDE_BLACK], SIDE_BLACK);
+  evalHorses(evalHorsesBuf[SIDE_RED], evalHorsesLen[SIDE_RED], SIDE_RED);
+  evalHorses(evalHorsesBuf[SIDE_BLACK], evalHorsesLen[SIDE_BLACK], SIDE_BLACK);
+  evalCannons(evalCannonsBuf[SIDE_RED], evalCannonsLen[SIDE_RED], evalHorsesBuf[SIDE_RED], evalHorsesLen[SIDE_RED], SIDE_RED);
+  evalCannons(evalCannonsBuf[SIDE_BLACK], evalCannonsLen[SIDE_BLACK], evalHorsesBuf[SIDE_BLACK], evalHorsesLen[SIDE_BLACK], SIDE_BLACK);
+
+  // 大子受袭/双捉/无根悬子威胁检测 (极速捕捉叶子节点漏判的捉双与抽子)
+  const evalHangingThreats = (list: Int32Array, len: number, ownerSide: number) => {
+    const enemySide = ownerSide ^ 1;
+    let penalty = 0;
+    for (let i = 0; i < len; i++) {
+      const sqIdx = list[i];
+      if (isSquareAttackedFast(sq, sqIdx, enemySide)) {
+        const tx = sqIdx % 9;
+        const ty = (sqIdx / 9) | 0;
+        const defended = isSquareAttackedFast(sq, sqIdx, ownerSide);
+        const pt = codeType(sq[sqIdx]);
+        const baseThreat = pt === PT_CHARIOT ? 110 : 55;
+        if (!defended) {
+          penalty += sideToMove === enemySide ? baseThreat * 2 : (baseThreat >> 1);
+        } else if (pt === PT_CHARIOT) {
+          penalty += sideToMove === enemySide ? 75 : 22;
+        }
+        if (tx >= 3 && tx <= 5 && (ty <= 2 || ty >= 7)) penalty += 12;
+      }
+    }
+    return penalty;
+  };
+
+  const redThreatPen = evalHangingThreats(evalMajorsBuf[SIDE_RED], evalMajorsLen[SIDE_RED], SIDE_RED);
+  const blackThreatPen = evalHangingThreats(evalMajorsBuf[SIDE_BLACK], evalMajorsLen[SIDE_BLACK], SIDE_BLACK);
+  mgRed -= redThreatPen; egRed -= redThreatPen;
+  mgBlack -= blackThreatPen; egBlack -= blackThreatPen;
+
+  // 九宫安全与缺士象惩罚（随进攻兵力非线性放大）
+  if (redAdvisors === 0) {
+    const p = 135 + blackKingAttackUnits * 28;
+    mgRed -= p; egRed -= p;
+  } else if (redAdvisors === 1 && blackKingAttackUnits >= 4) {
+    mgRed -= 45 + blackKingAttackUnits * 12;
+  }
+  if (redElephants === 0) {
+    const p = 95 + evalCannonsLen[SIDE_BLACK] * 42;
+    mgRed -= p; egRed -= p;
+  }
+  if (rKX !== 4 && redAdvisors <= 1) { mgRed -= 65; egRed -= 55; }
+
+  if (blackAdvisors === 0) {
+    const p = 135 + redKingAttackUnits * 28;
+    mgBlack -= p; egBlack -= p;
+  } else if (blackAdvisors === 1 && redKingAttackUnits >= 4) {
+    mgBlack -= 45 + redKingAttackUnits * 12;
+  }
+  if (blackElephants === 0) {
+    const p = 95 + evalCannonsLen[SIDE_RED] * 42;
+    mgBlack -= p; egBlack -= p;
+  }
+  if (bKX !== 4 && blackAdvisors <= 1) { mgBlack -= 65; egBlack -= 55; }
+
+  // 攻将协同加权
+  if (redKingAttackUnits >= 5) { mgBlack -= (redKingAttackUnits - 3) * 26; }
+  if (blackKingAttackUnits >= 5) { mgRed -= (blackKingAttackUnits - 3) * 26; }
+
+  // 平滑插值计算总分 (phase: 256=开中局, 0=残局)
+  const totalPhaseWeight = Math.min(16, redMajorsWeight + blackMajorsWeight);
+  const mgPhase = (totalPhaseWeight * 256) >> 4;
+  const egPhase = 256 - mgPhase;
+
+  const mgDiff = mgRed - mgBlack;
+  const egDiff = egRed - egBlack;
+  const evalRed = ((mgDiff * mgPhase + egDiff * egPhase) >> 8);
+  const tempo = 16;
+
+  return sideToMove === SIDE_RED ? (evalRed + tempo) : (-evalRed + tempo);
+};
+
+// ================= 搜索控制上下文 =================
+interface SearchContext {
+  startTime: number;
+  timeLimitMs: number;
+  nodes: number;
+  aborted: boolean;
+  maxSearchPly: number;
+}
+
+const checkTime = (ctx: SearchContext) => {
+  if ((ctx.nodes & 1023) === 0) {
+    if (Date.now() - ctx.startTime >= ctx.timeLimitMs) {
+      ctx.aborted = true;
+    }
+  }
+};
+
+// 判断该方是否仍有大子（用于 Null-Move 迫移防护）
+const hasMajorPiece = (pos: FastPosition, side: number): boolean => {
+  const sq = pos.sq;
+  for (let i = 0; i < BOARD_LEN; i++) {
+    const p = sq[i];
+    if (p !== 0 && codeSide(p) === side) {
+      const pt = codeType(p);
+      if (pt === PT_CHARIOT || pt === PT_HORSE || pt === PT_CANNON) return true;
+    }
+  }
+  return false;
+};
+
+// 检测当前局面是否在搜索路径中形成重复（返回重复次数）
+const countPathRepetitions = (pos: FastPosition): number => {
+  const hi = pos.hashHi;
+  const lo = pos.hashLo;
+  let hits = 0;
+  for (let i = pos.repLen - 2; i >= 0; i -= 2) {
+    if (pos.repHi[i] === hi && pos.repLo[i] === lo) {
+      hits++;
+    }
+  }
+  return hits;
+};
+
+// ================= 静态搜索 (Quiescence Search + SEE + 检查首层将军) =================
+const quiescenceFast = (
+  pos: FastPosition,
+  alpha: number,
+  beta: number,
+  side: number,
+  ply: number,
+  inCheck: boolean,
+  ctx: SearchContext
+): number => {
+  ctx.nodes++;
+  checkTime(ctx);
+  if (ctx.aborted) return 0;
+
+  if (ply >= MAX_PLY - 1) {
+    return evaluateFast(pos, side);
+  }
+
+  let standPat = -INFINITY_SCORE;
+  if (!inCheck) {
+    standPat = evaluateFast(pos, side);
+    if (standPat >= beta) return beta;
+    if (standPat > alpha) alpha = standPat;
+    // Delta 剪枝：即便白吃一只大车仍远不如 alpha
+    if (standPat + 1200 < alpha) return alpha;
+  }
+
+  // 被将军时生成全部着法以求应将解杀；未被将军时仅生成吃子着法
+  const count = generatePseudoMoves(pos, side, ply, !inCheck);
+  scoreMoves(pos, ply, count, 0, 0);
+
+  let legalCount = 0;
+  const enemy = side ^ 1;
+  const enemyKingBackup = pos.kingSq[enemy];
+
+  for (let i = 0; i < count; i++) {
+    const move = pickBestMove(ply, i, count);
+    const from = moveFrom(move);
+    const to = moveTo(move);
+
+    // 未被将军时跳过明显亏本送吃 (SEE < 0)
+    if (!inCheck) {
+      if (pos.sq[to] !== 0 && see(pos.sq, from, to) < 0) {
+        continue;
+      }
+      // Delta 细粒度剪枝：吃到的子加上裕度依然无法追平 alpha
+      const capPt = codeType(pos.sq[to]);
+      if (standPat + SEE_VAL[capPt] + 220 < alpha) {
+        continue;
+      }
+    }
+
+    const captured = makeMoveFast(pos, move);
+    if (isKingInCheckFast(pos, side)) {
+      unmakeMoveFast(pos, move, captured, enemyKingBackup);
+      continue;
+    }
+
+    legalCount++;
+    const nextInCheck = isKingInCheckFast(pos, enemy);
+    const score = -quiescenceFast(pos, -beta, -alpha, enemy, ply + 1, nextInCheck, ctx);
+    unmakeMoveFast(pos, move, captured, enemyKingBackup);
+
+    if (ctx.aborted) return 0;
+    if (score >= beta) return beta;
+    if (score > alpha) alpha = score;
+  }
+
+  if (inCheck && legalCount === 0) {
+    return -MATE_SCORE + ply;
+  }
+
+  return alpha;
+};
+
+// ================= 主 Alpha-Beta (PVS + NMP + Razoring + RFP + Futility + LMP + Safe LMR) =================
+const alphaBetaFast = (
+  pos: FastPosition,
+  depth: number,
+  alpha: number,
+  beta: number,
+  side: number,
+  ply: number,
+  inCheck: boolean,
+  allowNull: boolean,
+  prevMove: number,
+  ctx: SearchContext
+): number => {
+  ctx.nodes++;
+  checkTime(ctx);
+  if (ctx.aborted) return 0;
+
+  if (ply >= MAX_PLY - 1) {
+    return evaluateFast(pos, side);
+  }
+
+  const pvNode = beta - alpha > 1;
+
+  // 路径重复局面判和/轻微藐视（防止无休止兜圈或漏判逼和）
+  if (ply > 0 && countPathRepetitions(pos) >= 1) {
+    return 0;
+  }
+
+  // Mate Distance Pruning
+  const mateAlpha = Math.max(alpha, -MATE_SCORE + ply);
+  const mateBeta = Math.min(beta, MATE_SCORE - ply - 1);
+  if (mateAlpha >= mateBeta) return mateAlpha;
+
+  // 置换表查询 (TT Lookup)
+  const ttIdx = pos.hashLo & TT_MASK;
+  let ttBestMove = 0;
+  if (ttFlag[ttIdx] !== TT_NONE && ttKeyHi[ttIdx] === pos.hashHi && ttKeyLo[ttIdx] === pos.hashLo) {
+    ttBestMove = ttMove[ttIdx];
+    if (!pvNode && ttDepth[ttIdx] >= depth) {
+      const stored = scoreFromTT(ttScore[ttIdx], ply);
+      const flag = ttFlag[ttIdx];
+      if (flag === TT_EXACT) return stored;
+      if (flag === TT_LOWER && stored >= beta) return stored;
+      if (flag === TT_UPPER && stored <= alpha) return stored;
+    }
+  }
+
+  // 将军延伸
+  if (inCheck && ply < ctx.maxSearchPly) {
+    depth++;
+  }
+
+  if (depth <= 0) {
+    return quiescenceFast(pos, alpha, beta, side, ply, inCheck, ctx);
+  }
+
+  // 静态局面估值（供裁剪启发用）
+  const staticEval = inCheck ? -INFINITY_SCORE : evaluateFast(pos, side);
+
+  // Reverse Futility Pruning (Static Null Move Pruning)
+  if (!pvNode && !inCheck && depth <= 3 && staticEval - 160 * depth >= beta) {
+    return staticEval - 160 * depth;
+  }
+
+  // Razoring (浅层极差局面提前进入静态搜索)
+  if (!pvNode && !inCheck && depth <= 2 && staticEval + 240 * depth <= alpha) {
+    const qVal = quiescenceFast(pos, alpha, beta, side, ply, false, ctx);
+    if (qVal <= alpha) return qVal;
+  }
+
+  // Null-Move Pruning (带逼和检测与静态分守卫)
+  if (
+    allowNull &&
+    !pvNode &&
+    !inCheck &&
+    depth >= 3 &&
+    staticEval >= beta &&
+    hasMajorPiece(pos, side)
+  ) {
+    const R = depth >= 6 ? 3 : 2;
+    pos.repHi[pos.repLen] = pos.hashHi;
+    pos.repLo[pos.repLen] = pos.hashLo;
+    pos.repLen++;
+    pos.hashHi = (pos.hashHi ^ ZOBRIST_SIDE_HI) >>> 0;
+    pos.hashLo = (pos.hashLo ^ ZOBRIST_SIDE_LO) >>> 0;
+
+    const nullVal = -alphaBetaFast(pos, depth - 1 - R, -beta, -beta + 1, side ^ 1, ply + 1, false, false, 0, ctx);
+
+    pos.repLen--;
+    pos.hashHi = pos.repHi[pos.repLen];
+    pos.hashLo = pos.repLo[pos.repLen];
+
+    if (ctx.aborted) return 0;
+    if (nullVal >= beta) {
+      return nullVal > MATE_THRESHOLD ? beta : nullVal;
+    }
+  }
+
+  // IIR: 深层无 TT 着法时降 1 层，先找准主变
+  if (depth >= 4 && ttBestMove === 0 && !inCheck) {
+    depth--;
+  }
+
+  const count = generatePseudoMoves(pos, side, ply, false);
+  scoreMoves(pos, ply, count, ttBestMove, prevMove);
+
+  const enemy = side ^ 1;
+  const enemyKingBackup = pos.kingSq[enemy];
+  const origAlpha = alpha;
+  let bestScore = -INFINITY_SCORE;
+  let bestMove = 0;
+  let legalMoves = 0;
+  const canFutilityPrune = !pvNode && !inCheck && depth <= 3 && staticEval + 135 * depth <= alpha;
+  const lmpLimit = 6 + depth * depth;
+
+  for (let i = 0; i < count; i++) {
+    const move = pickBestMove(ply, i, count);
+    const from = moveFrom(move);
+    const to = moveTo(move);
+    const isCapture = pos.sq[to] !== 0;
+
+    // 走前过滤：LMP 与浅层 Futility 裁剪准备
+    const captured = makeMoveFast(pos, move);
+    if (isKingInCheckFast(pos, side)) {
+      unmakeMoveFast(pos, move, captured, enemyKingBackup);
+      continue;
+    }
+
+    legalMoves++;
+    const givesCheck = isKingInCheckFast(pos, enemy);
+    const isKiller = ply < MAX_PLY && (move === killer1[ply] || move === killer2[ply]);
+
+    // Futility Pruning & Late Move Pruning (绝不裁剪将军、吃子、杀手着法)
+    if (legalMoves > 1 && !isCapture && !givesCheck && !isKiller && bestScore > -MATE_THRESHOLD) {
+      if (canFutilityPrune) {
+        unmakeMoveFast(pos, move, captured, enemyKingBackup);
+        continue;
+      }
+      if (!pvNode && !inCheck && depth <= 3 && legalMoves > lmpLimit) {
+        unmakeMoveFast(pos, move, captured, enemyKingBackup);
+        continue;
+      }
+    }
+
+    let val: number;
+    const ext = givesCheck && ply < ctx.maxSearchPly ? 1 : 0;
+    const nextDepth = depth - 1 + ext;
+
+    if (legalMoves === 1) {
+      val = -alphaBetaFast(pos, nextDepth, -beta, -alpha, enemy, ply + 1, givesCheck, true, move, ctx);
+    } else {
+      // 安全 LMR：仅对后排非吃子、非将军、非杀手走法削减深度
+      let reduction = 0;
+      if (depth >= 3 && legalMoves >= 4 && !isCapture && !givesCheck && !inCheck && !isKiller) {
+        reduction = LMR_TABLE[Math.min(depth, MAX_PLY)][Math.min(legalMoves, 139)];
+        if (pvNode && reduction > 0) reduction--;
+        if (reduction >= nextDepth) reduction = Math.max(0, nextDepth - 1);
+      }
+
+      val = -alphaBetaFast(pos, nextDepth - reduction, -alpha - 1, -alpha, enemy, ply + 1, givesCheck, true, move, ctx);
+
+      if (!ctx.aborted && val > alpha && reduction > 0) {
+        val = -alphaBetaFast(pos, nextDepth, -alpha - 1, -alpha, enemy, ply + 1, givesCheck, true, move, ctx);
+      }
+      if (!ctx.aborted && val > alpha && val < beta) {
+        val = -alphaBetaFast(pos, nextDepth, -beta, -alpha, enemy, ply + 1, givesCheck, true, move, ctx);
+      }
+    }
+
+    unmakeMoveFast(pos, move, captured, enemyKingBackup);
+    if (ctx.aborted) return 0;
+
+    if (val > bestScore) {
+      bestScore = val;
+      bestMove = move;
+    }
+
+    if (val > alpha) {
+      alpha = val;
+      if (alpha >= beta) {
+        // Beta 截断：更新杀手、对策、历史启发表
+        if (!isCapture && ply < MAX_PLY) {
+          if (killer1[ply] !== move) {
+            killer2[ply] = killer1[ply];
+            killer1[ply] = move;
+          }
+          if (prevMove > 0) {
+            counterMovesFlat[moveFrom(prevMove) * BOARD_LEN + moveTo(prevMove)] = move;
+          }
+          const hIdx = from * BOARD_LEN + to;
+          const bonus = depth * depth;
+          historyFlat[hIdx] = Math.min(16384, historyFlat[hIdx] + bonus - ((historyFlat[hIdx] * bonus) >> 14));
+        }
+
+        // 写入 TT (仅在更深或同代时覆盖)
+        if (ttGen[ttIdx] !== currentTTGen || depth >= ttDepth[ttIdx]) {
+          ttKeyHi[ttIdx] = pos.hashHi;
+          ttKeyLo[ttIdx] = pos.hashLo;
+          ttMove[ttIdx] = move;
+          ttScore[ttIdx] = scoreToTT(beta, ply);
+          ttDepth[ttIdx] = depth;
+          ttFlag[ttIdx] = TT_LOWER;
+          ttGen[ttIdx] = currentTTGen;
+        }
+        return beta;
+      }
+    }
+  }
+
+  if (legalMoves === 0) {
+    return -MATE_SCORE + ply;
+  }
+
+  if (ttGen[ttIdx] !== currentTTGen || depth >= ttDepth[ttIdx]) {
+    ttKeyHi[ttIdx] = pos.hashHi;
+    ttKeyLo[ttIdx] = pos.hashLo;
+    ttMove[ttIdx] = bestMove;
+    ttScore[ttIdx] = scoreToTT(bestScore, ply);
+    ttDepth[ttIdx] = depth;
+    ttFlag[ttIdx] = bestScore > origAlpha ? TT_EXACT : TT_UPPER;
+    ttGen[ttIdx] = currentTTGen;
+  }
+
+  return bestScore;
+};
+
+// ================= 公开辅助：哈希 / 估值 / 合法走法 (兼容既有调用) =================
+export const computeHash = (board: BoardState, turn: Color): number => {
+  const pos = boardToFastPos(board, turn);
+  return pos.hashLo;
+};
+
+export const evaluateBoard = (board: BoardState, turn: Color): number => {
+  const pos = boardToFastPos(board, turn);
+  return evaluateFast(pos, turn === Color.RED ? SIDE_RED : SIDE_BLACK);
+};
+
+export interface ScoredMove {
+  move: Move;
+  score: number;
+}
 
 export const getAllLegalMoves = (
-    board: BoardState, 
-    color: Color, 
-    ttMove?: Move, 
-    prevMove?: Move,
-    ply: number = 0
+  board: BoardState,
+  color: Color,
+  ttMoveObj?: Move,
+  _prevMove?: Move,
+  _ply: number = 0
 ): ScoredMove[] => {
-    const moves: ScoredMove[] = [];
-    const enemyColor = color === Color.RED ? Color.BLACK : Color.RED;
+  const pos = boardToFastPos(board, color);
+  const side = color === Color.RED ? SIDE_RED : SIDE_BLACK;
+  const count = generatePseudoMoves(pos, side, 0, false);
 
-    // 对策着法查询
-    const counter = prevMove 
-        ? counterMoves[prevMove.from.y][prevMove.from.x][prevMove.to.y][prevMove.to.x]
-        : null;
+  const ttCode = ttMoveObj
+    ? encodeMove(ttMoveObj.from.y * 9 + ttMoveObj.from.x, ttMoveObj.to.y * 9 + ttMoveObj.to.x)
+    : 0;
+  scoreMoves(pos, 0, count, ttCode, 0);
 
-    for (let y = 0; y < ROWS; y++) {
-        for (let x = 0; x < COLS; x++) {
-            const p = board[y][x];
-            if (p && p.color === color) {
-                const dests = getValidMoves(board, { x, y });
-                for (const to of dests) {
-                    if (!willBeChecked(board, { from: { x, y }, to }, color)) {
-                        const target = board[to.y][to.x];
-                        let sortScore = 0;
-
-                        // 1. TT 最佳着法 (置换表顶格命中)
-                        if (ttMove && ttMove.from.x === x && ttMove.from.y === y && ttMove.to.x === to.x && ttMove.to.y === to.y) {
-                            sortScore += 2000000;
-                        } else {
-                            // 检查是否将军
-                            board[to.y][to.x] = p;
-                            board[y][x] = null;
-                            const givesCheck = isKingInDanger(board, enemyColor);
-                            board[y][x] = p;
-                            board[to.y][to.x] = target;
-
-                            // 2. 吃子排序 (结合 MVV-LVA 与 SEE 快速预筛)
-                            if (target) {
-                                const isGoodCap = isWinningOrEqualCapture(board, { from: { x, y }, to }, p, target);
-                                if (isGoodCap) {
-                                    sortScore += 100000 + PIECE_VALUES[target.type] * 10 - PIECE_VALUES[p.type];
-                                } else {
-                                    // 冒进送吃着法，排在杀手与安步之后
-                                    sortScore += 1000 - (PIECE_VALUES[p.type] - PIECE_VALUES[target.type]);
-                                }
-                            } 
-                            // 3. 杀手着法 (Killer Heuristic)
-                            else if (ply < MAX_PLY) {
-                                const k1 = killerMoves[ply][0];
-                                const k2 = killerMoves[ply][1];
-                                if (k1 && k1.from.x === x && k1.from.y === y && k1.to.x === to.x && k1.to.y === to.y) {
-                                    sortScore += 50000;
-                                } else if (k2 && k2.from.x === x && k2.from.y === y && k2.to.x === to.x && k2.to.y === to.y) {
-                                    sortScore += 40000;
-                                }
-                            }
-
-                            // 4. 对策着法 (Countermove Heuristic)
-                            if (counter && counter.from.x === x && counter.from.y === y && counter.to.x === to.x && counter.to.y === to.y) {
-                                sortScore += 30000;
-                            }
-
-                            // 5. 将军迫着
-                            if (givesCheck) {
-                                sortScore += 15000;
-                            }
-
-                            // 6. 历史启发表累加
-                            sortScore += Math.min(historyTable[y][x][to.y][to.x], 12000);
-                        }
-
-                        moves.push({ move: { from: { x, y }, to }, score: sortScore });
-                    }
-                }
-            }
-        }
+  const legal: ScoredMove[] = [];
+  const enemyKingBackup = pos.kingSq[side ^ 1];
+  for (let i = 0; i < count; i++) {
+    const m = moveStack[0][i];
+    const s = scoreStack[0][i];
+    const captured = makeMoveFast(pos, m);
+    const illegal = isKingInCheckFast(pos, side);
+    const givesCheck = !illegal && isKingInCheckFast(pos, side ^ 1);
+    unmakeMoveFast(pos, m, captured, enemyKingBackup);
+    if (!illegal) {
+      legal.push({
+        move: toObjMove(m),
+        score: s + (givesCheck ? 25000 : 0),
+      });
     }
-    return moves.sort((a, b) => b.score - a.score);
+  }
+
+  return legal.sort((a, b) => b.score - a.score);
 };
 
-// 仅生成吃子合法着法 (专门用于静态搜索极速剪枝)
-const getCaptureMoves = (board: BoardState, color: Color): ScoredMove[] => {
-    const moves: ScoredMove[] = [];
-    for (let y = 0; y < ROWS; y++) {
-        for (let x = 0; x < COLS; x++) {
-            const p = board[y][x];
-            if (p && p.color === color) {
-                const dests = getValidMoves(board, { x, y });
-                for (const to of dests) {
-                    const target = board[to.y][to.x];
-                    if (target && target.color !== color) {
-                        if (!willBeChecked(board, { from: { x, y }, to }, color)) {
-                            const sortScore = 50000 + PIECE_VALUES[target.type] * 10 - PIECE_VALUES[p.type];
-                            moves.push({ move: { from: { x, y }, to }, score: sortScore });
-                        }
-                    }
-                }
-            }
-        }
+// ================= 根搜索核心：迭代加深 + Aspiration Windows + 重复回避 =================
+interface RootEvaluatedMove {
+  move: Move;
+  moveCode: number;
+  score: number;
+}
+
+const runRootSearch = (
+  board: BoardState,
+  turn: Color,
+  maxDepth: number,
+  timeLimitMs: number,
+  recentFens: string[] = []
+): { bestMove: Move | null; bestScore: number; sortedMoves: RootEvaluatedMove[]; depthReached: number; nodes: number } => {
+  resetSearchHeuristics();
+  const pos = boardToFastPos(board, turn);
+  const side = turn === Color.RED ? SIDE_RED : SIDE_BLACK;
+  const enemy = side ^ 1;
+  const enemyKingBackup = pos.kingSq[enemy];
+
+  // 注入对局历史哈希以便在 search 里感知历史重复局面
+  const fenCounts = new Map<string, number>();
+  for (const f of recentFens) {
+    fenCounts.set(f, (fenCounts.get(f) || 0) + 1);
+  }
+
+  // 生成并过滤合法着法
+  const pseudoCount = generatePseudoMoves(pos, side, 0, false);
+  scoreMoves(pos, 0, pseudoCount, 0, 0);
+
+  const rootMoves: RootEvaluatedMove[] = [];
+  for (let i = 0; i < pseudoCount; i++) {
+    const m = pickBestMove(0, i, pseudoCount);
+    const captured = makeMoveFast(pos, m);
+    const illegal = isKingInCheckFast(pos, side);
+    unmakeMoveFast(pos, m, captured, enemyKingBackup);
+    if (!illegal) {
+      rootMoves.push({
+        move: toObjMove(m),
+        moveCode: m,
+        score: -INFINITY_SCORE,
+      });
     }
-    return moves.sort((a, b) => b.score - a.score);
-};
+  }
 
-// 静态搜索 (Quiescence Search) - 结合 SEE 与 Delta Pruning，彻底避免地平线效应与冒进弃子
-const quiescenceSearch = (
-    board: BoardState, 
-    alpha: number, 
-    beta: number, 
-    turn: Color, 
-    hash: number,
-    qDepth: number = 0
-): number => {
-    const inCheck = isKingInDanger(board, turn);
+  if (rootMoves.length === 0) {
+    return { bestMove: null, bestScore: -MATE_SCORE, sortedMoves: [], depthReached: 0, nodes: 0 };
+  }
 
-    // 如果处于将军状态，绝不能 stand-pat 逃避！必须搜索应将解法
-    if (!inCheck) {
-        const standPat = evaluateBoard(board, turn);
-        if (standPat >= beta) return beta;
-        if (standPat > alpha) alpha = standPat;
+  if (rootMoves.length === 1) {
+    return {
+      bestMove: rootMoves[0].move,
+      bestScore: evaluateFast(pos, side),
+      sortedMoves: rootMoves,
+      depthReached: 1,
+      nodes: 1,
+    };
+  }
 
-        // Delta 剪枝：如果加上吃大车(900分)+安全裕度(150分)依然小于 alpha，则提前剪枝
-        if (standPat + 1050 < alpha) return alpha;
-    }
+  const ctx: SearchContext = {
+    startTime: Date.now(),
+    timeLimitMs,
+    nodes: 0,
+    aborted: false,
+    maxSearchPly: Math.min(MAX_PLY - 4, maxDepth + 8),
+  };
 
-    if (qDepth >= 6) {
-        return evaluateBoard(board, turn);
-    }
+  let overallBestMove = rootMoves[0].move;
+  let overallBestCode = rootMoves[0].moveCode;
+  let overallBestScore = -INFINITY_SCORE;
+  let depthReached = 0;
 
-    // 未被将军时，仅搜索吃子着法
-    const moves = inCheck 
-        ? getAllLegalMoves(board, turn, undefined, undefined, 0) 
-        : getCaptureMoves(board, turn);
+  // 临时棋盘副本用于检查是否直接触发历史重复 FEN
+  const fenCheckBoard = fenCounts.size > 0
+    ? board.map(r => r.map(p => (p ? { ...p } : null)))
+    : null;
+  const nextTurnColor = turn === Color.RED ? Color.BLACK : Color.RED;
 
-    if (moves.length === 0) {
-        return inCheck ? (-MATE_SCORE + qDepth) : alpha;
-    }
+  for (let depth = 1; depth <= maxDepth; depth++) {
+    // 排序：上一轮最佳走法置顶
+    rootMoves.sort((a, b) => {
+      if (a.moveCode === overallBestCode) return -1;
+      if (b.moveCode === overallBestCode) return 1;
+      return b.score - a.score;
+    });
 
-    for (const { move } of moves) {
-        const fromP = board[move.from.y][move.from.x];
-        const toP = board[move.to.y][move.to.x];
-        if (!fromP) continue;
-
-        // 未被将军时，跳过明显亏损的吃子 (SEE < 0)
-        if (!inCheck && toP && !isWinningOrEqualCapture(board, move, fromP, toP)) {
-            continue;
-        }
-
-        board[move.to.y][move.to.x] = fromP;
-        board[move.from.y][move.from.x] = null;
-        
-        const nextTurn = turn === Color.RED ? Color.BLACK : Color.RED;
-        const nextHash = updateHash(hash, move.from, move.to, fromP, toP);
-        const score = -quiescenceSearch(board, -beta, -alpha, nextTurn, nextHash, qDepth + 1);
-        
-        board[move.from.y][move.from.x] = fromP;
-        board[move.to.y][move.to.x] = toP;
-        
-        if (score >= beta) return beta;
-        if (score > alpha) alpha = score;
-    }
-    return alpha;
-};
-
-// ================= 主 Alpha-Beta 搜索 (支持 PVS、LMR、增量哈希与对策启发) =================
-const alphaBeta = (
-    board: BoardState, 
-    depth: number, 
-    alpha: number, 
-    beta: number, 
-    turn: Color,
-    hash: number,
-    ply: number = 0,
-    allowNull: boolean = true,
-    prevMove?: Move
-): number => {
-    const ttEntry = TT.get(hash);
-    if (ttEntry && ttEntry.depth >= depth) {
-        if (ttEntry.flag === 0) return ttEntry.score;
-        if (ttEntry.flag === 1 && ttEntry.score >= beta) return ttEntry.score;
-        if (ttEntry.flag === 2 && ttEntry.score <= alpha) return ttEntry.score;
+    let alpha = -INFINITY_SCORE;
+    let beta = INFINITY_SCORE;
+    let delta = 45;
+    if (depth >= 4 && overallBestScore > -MATE_THRESHOLD && overallBestScore < MATE_THRESHOLD) {
+      alpha = overallBestScore - delta;
+      beta = overallBestScore + delta;
     }
 
-    const inCheck = isKingInDanger(board, turn);
-    // 搜索延伸：将军延伸 (使杀局与绝杀组合拳推演更深)
-    if (inCheck && ply < 8) {
-        depth++;
-    }
+    let iterCompleted = false;
+    let iterBestMove = rootMoves[0].move;
+    let iterBestCode = rootMoves[0].moveCode;
+    let iterBestScore = -INFINITY_SCORE;
 
-    if (depth <= 0) {
-        return quiescenceSearch(board, alpha, beta, turn, hash, 0);
-    }
+    while (!ctx.aborted) {
+      const initialAlpha = alpha;
+      const initialBeta = beta;
+      iterBestScore = -INFINITY_SCORE;
 
-    // 空步剪枝 (Null-Move Pruning, R=2)
-    if (allowNull && !inCheck && depth >= 3) {
-        const nextTurn = turn === Color.RED ? Color.BLACK : Color.RED;
-        const nullHash = hash ^ ZOBRIST_SIDE;
-        const nullScore = -alphaBeta(board, depth - 1 - 2, -beta, -beta + 1, nextTurn, nullHash, ply + 1, false, undefined);
-        if (nullScore >= beta) {
-            return beta;
-        }
-    }
+      for (let i = 0; i < rootMoves.length; i++) {
+        const rm = rootMoves[i];
+        const m = rm.moveCode;
 
-    const moves = getAllLegalMoves(board, turn, ttEntry?.bestMove, prevMove, ply);
-    if (moves.length === 0) {
-        // 中国象棋规则：无合法走步即为困毙或绝杀，走棋方直接判负
-        return -MATE_SCORE + ply;
-    }
-
-    // 唯一应手延伸：当被将军且仅有 1 步合法着法时，分支因子为 1，直接深化 1 层
-    if (inCheck && moves.length === 1 && ply < 10) {
-        depth++;
-    }
-
-    let flag: 0 | 1 | 2 = 2; // 默认 UPPERBOUND
-    let bestMove: Move | undefined = undefined;
-    let bSearchPv = true;
-
-    for (let i = 0; i < moves.length; i++) {
-        const { move } = moves[i];
-        const fromP = board[move.from.y][move.from.x];
-        const toP = board[move.to.y][move.to.x];
-        if (!fromP) continue;
-
-        board[move.to.y][move.to.x] = fromP;
-        board[move.from.y][move.from.x] = null;
-        
-        const nextTurn = turn === Color.RED ? Color.BLACK : Color.RED;
-        const nextHash = updateHash(hash, move.from, move.to, fromP, toP);
+        const captured = makeMoveFast(pos, m);
+        const givesCheck = isKingInCheckFast(pos, enemy);
         let val: number;
 
-        if (bSearchPv) {
-            // 主变分支 (PV Move): 全窗口搜索
-            val = -alphaBeta(board, depth - 1, -beta, -alpha, nextTurn, nextHash, ply + 1, true, move);
+        if (i === 0) {
+          val = -alphaBetaFast(pos, depth - 1, -beta, -alpha, enemy, 1, givesCheck, true, m, ctx);
         } else {
-            // 非主要变例：Late Move Reduction (LMR) 静步深度削减
-            let reduction = 0;
-            if (depth >= 3 && i >= 4 && !inCheck && !toP && ply < MAX_PLY) {
-                reduction = 1;
-                if (depth >= 5 && i >= 8) reduction = 2;
-            }
+          val = -alphaBetaFast(pos, depth - 1, -alpha - 1, -alpha, enemy, 1, givesCheck, true, m, ctx);
+          if (!ctx.aborted && val > alpha && val < beta) {
+            val = -alphaBetaFast(pos, depth - 1, -beta, -alpha, enemy, 1, givesCheck, true, m, ctx);
+          }
+        }
+        unmakeMoveFast(pos, m, captured, enemyKingBackup);
 
-            // 零窗口试探侦测 (Null-Window Scout Search)
-            val = -alphaBeta(board, depth - 1 - reduction, -alpha - 1, -alpha, nextTurn, nextHash, ply + 1, true, move);
+        if (ctx.aborted) break;
 
-            // 若试探失败并超越 alpha，以全窗口重新深搜
-            if (val > alpha && (reduction > 0 || val < beta)) {
-                val = -alphaBeta(board, depth - 1, -beta, -alpha, nextTurn, nextHash, ply + 1, true, move);
-            }
+        // 避免高优/均势时落入三次重复和棋循环
+        if (fenCheckBoard && val > -75 && val < MATE_THRESHOLD) {
+          const fromObj = rm.move.from;
+          const toObj = rm.move.to;
+          const fp = fenCheckBoard[fromObj.y][fromObj.x];
+          const tp = fenCheckBoard[toObj.y][toObj.x];
+          fenCheckBoard[toObj.y][toObj.x] = fp;
+          fenCheckBoard[fromObj.y][fromObj.x] = null;
+          const nextFen = boardToFen(fenCheckBoard, nextTurnColor);
+          fenCheckBoard[fromObj.y][fromObj.x] = fp;
+          fenCheckBoard[toObj.y][toObj.x] = tp;
+
+          const hits = fenCounts.get(nextFen) || 0;
+          if (hits >= 1) {
+            val -= hits * 140;
+          }
         }
-        
-        board[move.from.y][move.from.x] = fromP;
-        board[move.to.y][move.to.x] = toP;
-        
-        if (val >= beta) {
-            // 产生 Beta 截断，记录杀手着法、对策着法与历史分
-            if (!toP && ply < MAX_PLY) {
-                killerMoves[ply][1] = killerMoves[ply][0];
-                killerMoves[ply][0] = move;
-                if (prevMove) {
-                    counterMoves[prevMove.from.y][prevMove.from.x][prevMove.to.y][prevMove.to.x] = move;
-                }
-            }
-            historyTable[move.from.y][move.from.x][move.to.y][move.to.x] += depth * depth;
-            TT.set(hash, { depth, score: beta, flag: 1, bestMove: move });
-            return beta;
+
+        rm.score = val;
+        if (val > iterBestScore) {
+          iterBestScore = val;
+          iterBestMove = rm.move;
+          iterBestCode = m;
         }
-        if (val > alpha) {
-            alpha = val;
-            bSearchPv = false;
-            flag = 0; // EXACT
-            bestMove = move;
-        }
+        if (val > alpha) alpha = val;
+      }
+
+      if (ctx.aborted) break;
+
+      if (iterBestScore <= initialAlpha && initialAlpha > -INFINITY_SCORE) {
+        alpha = Math.max(-INFINITY_SCORE, iterBestScore - delta);
+        delta *= 2;
+      } else if (iterBestScore >= initialBeta && initialBeta < INFINITY_SCORE) {
+        beta = Math.min(INFINITY_SCORE, iterBestScore + delta);
+        delta *= 2;
+      } else {
+        iterCompleted = true;
+        break;
+      }
+      if (delta > 1200) {
+        alpha = -INFINITY_SCORE;
+        beta = INFINITY_SCORE;
+      }
     }
 
-    TT.set(hash, { depth, score: alpha, flag, bestMove });
-    return alpha;
+    if (iterCompleted) {
+      overallBestMove = iterBestMove;
+      overallBestCode = iterBestCode;
+      overallBestScore = iterBestScore;
+      depthReached = depth;
+    } else {
+      break;
+    }
+
+    if (overallBestScore >= MATE_SCORE - 40 || Date.now() - ctx.startTime >= timeLimitMs) {
+      break;
+    }
+  }
+
+  rootMoves.sort((a, b) => {
+    if (a.moveCode === overallBestCode) return -1;
+    if (b.moveCode === overallBestCode) return 1;
+    return b.score - a.score;
+  });
+
+  return {
+    bestMove: overallBestMove,
+    bestScore: overallBestScore,
+    sortedMoves: rootMoves,
+    depthReached,
+    nodes: ctx.nodes,
+  };
 };
 
-// ================= 分析功能与战术说明 =================
+// ================= 战术与中文记谱法 =================
 const analyzeTactic = (board: BoardState, move: Move, score: number): string => {
-    const fromP = board[move.from.y][move.from.x];
-    const toP = board[move.to.y][move.to.x];
-    if (!fromP) return "战略调度";
+  const fromP = board[move.from.y][move.from.x];
+  const toP = board[move.to.y][move.to.x];
+  if (!fromP) return '战略调度';
 
-    if (toP) {
-        return `吃${PIECE_CHARS[toP.type][toP.color === Color.RED ? 0 : 1]}夺子，占领关键枢纽`;
-    }
-    if (fromP.type === PieceType.CHARIOT) {
-        if (move.to.y === 1 || move.to.y === 8) return "车占下二道咽喉要道，直锁敌将";
-        if (move.to.x === 3 || move.to.x === 5) return "车占肋道锁喉，威震敌宫";
-        if (move.to.y === 4 || move.to.y === 5) return "巡河车扼守要津，压制敌兵马";
-        return "抢占大路，车控通津要道";
-    }
-    if (fromP.type === PieceType.HORSE) {
-        if (move.to.y === 1 || move.to.y === 8) return "跃进卧槽马杀势，形成将门杀绝";
-        if (move.to.y === 2 || move.to.y === 7) return "跃马挂角，控扼敌将门肋线";
-        return "跃马抢占中央战术要点";
-    }
-    if (fromP.type === PieceType.CANNON) {
-        if (move.to.x === 4) return "架中炮威震中路，直逼将帅";
-        if (move.to.y === 0 || move.to.y === 9) return "沉底炮配合车马，暗伏杀势";
-        return "炮打冷着，暗藏牵制之机";
-    }
-    if (fromP.type === PieceType.SOLDIER) {
-        return "挺兵制马，开通大子进攻通途";
-    }
-    return score > 200 ? "特大优势推进，步步紧逼" : "沉稳布阵，防守固若金汤";
+  if (score >= MATE_THRESHOLD) {
+    return '连环绝杀算路成势，胜局已定';
+  }
+  if (toP) {
+    return `吃${PIECE_CHARS[toP.type][toP.color === Color.RED ? 0 : 1]}夺子，掌握攻杀主动`;
+  }
+  if (fromP.type === PieceType.CHARIOT) {
+    if (move.to.y === 1 || move.to.y === 8) return '车占下二道锁喉，直逼敌宫将门';
+    if (move.to.x === 3 || move.to.x === 5) return '车占肋道要津，牵制敌方士象';
+    if (move.to.y === 4 || move.to.y === 5) return '巡河车压制河界，封锁敌军出路';
+    return '出车抢占通津大路，扩大活动幅度';
+  }
+  if (fromP.type === PieceType.HORSE) {
+    if (move.to.y === 1 || move.to.y === 8) return '跃入卧槽要津，暗伏连环杀着';
+    if (move.to.y === 2 || move.to.y === 7) return '跃马挂角控肋，威胁敌宫要害';
+    return '盘马跃进抢占先手要点';
+  }
+  if (fromP.type === PieceType.CANNON) {
+    if (move.to.x === 4) return '镇中架炮瞄将，威慑敌方中路';
+    if (move.to.y === 0 || move.to.y === 9) return '沉底炮配合大子，暗蓄杀机';
+    return '灵动调炮，借势牵制反击';
+  }
+  if (fromP.type === PieceType.SOLDIER) {
+    return '挺兵渡河压迫，开通己方大子通路';
+  }
+  return score > 150 ? '借势推进扩先，步步紧逼' : '稳健调阵护盘，静待战机';
 };
 
-// ================= 中文标准记谱法 (如 "炮二平五", "前炮平五", "马8进7") =================
 export const getMoveName = (board: BoardState, move: Move): string => {
-    const p = board[move.from.y][move.from.x];
-    if (!p) return "";
-    const isRed = p.color === Color.RED;
-    const colName = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
-    const numName = ["", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-    
-    const getCol = (x: number, c: Color) => c === Color.RED ? (9 - x) : (x + 1);
+  const p = board[move.from.y][move.from.x];
+  if (!p) return '';
+  const isRed = p.color === Color.RED;
+  const colName = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+  const numName = ['', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
-    const fromColIdx = getCol(move.from.x, p.color);
-    const toColIdx = getCol(move.to.x, p.color);
-    const pieceChar = isRed ? PIECE_CHARS[p.type][0] : PIECE_CHARS[p.type][1];
-    
-    // 检查同列是否有两个相同的棋子 (如双车、双炮、双兵/卒同列)
-    let hasSamePieceInCol = false;
-    let isFrontPiece = false;
-    for (let checkY = 0; checkY < ROWS; checkY++) {
-        if (checkY !== move.from.y) {
-            const otherP = board[checkY][move.from.x];
-            if (otherP && otherP.type === p.type && otherP.color === p.color) {
-                hasSamePieceInCol = true;
-                // 红棋 y 较小为前，黑棋 y 较大为前
-                isFrontPiece = isRed ? (move.from.y < checkY) : (move.from.y > checkY);
-                break;
-            }
-        }
+  const getCol = (x: number, c: Color) => (c === Color.RED ? 9 - x : x + 1);
+
+  const fromColIdx = getCol(move.from.x, p.color);
+  const toColIdx = getCol(move.to.x, p.color);
+  const pieceChar = isRed ? PIECE_CHARS[p.type][0] : PIECE_CHARS[p.type][1];
+
+  let hasSamePieceInCol = false;
+  let isFrontPiece = false;
+  for (let checkY = 0; checkY < ROWS; checkY++) {
+    if (checkY !== move.from.y) {
+      const otherP = board[checkY][move.from.x];
+      if (otherP && otherP.type === p.type && otherP.color === p.color) {
+        hasSamePieceInCol = true;
+        isFrontPiece = isRed ? move.from.y < checkY : move.from.y > checkY;
+        break;
+      }
     }
+  }
 
-    let fromStr = "";
-    if (hasSamePieceInCol) {
-        fromStr = isFrontPiece ? "前" : "后";
-    } else {
-        fromStr = isRed ? colName[fromColIdx] : numName[fromColIdx];
-    }
+  let fromStr = '';
+  if (hasSamePieceInCol) {
+    fromStr = isFrontPiece ? '前' : '后';
+  } else {
+    fromStr = isRed ? colName[fromColIdx] : numName[fromColIdx];
+  }
 
-    let dirStr = "";
-    let destStr = "";
-    const dy = isRed ? (move.from.y - move.to.y) : (move.to.y - move.from.y);
-    const absDy = Math.abs(move.from.y - move.to.y);
-    if (dy > 0) dirStr = "进";
-    else if (dy < 0) dirStr = "退";
-    else dirStr = "平";
+  let dirStr = '';
+  let destStr = '';
+  const dy = isRed ? move.from.y - move.to.y : move.to.y - move.from.y;
+  const absDy = Math.abs(move.from.y - move.to.y);
+  if (dy > 0) dirStr = '进';
+  else if (dy < 0) dirStr = '退';
+  else dirStr = '平';
 
-    if ([PieceType.HORSE, PieceType.ELEPHANT, PieceType.ADVISOR].includes(p.type) || dirStr === "平") {
-         destStr = isRed ? colName[toColIdx] : numName[toColIdx];
-    } else {
-         destStr = isRed ? colName[absDy] : numName[absDy];
-    }
+  if ([PieceType.HORSE, PieceType.ELEPHANT, PieceType.ADVISOR].includes(p.type) || dirStr === '平') {
+    destStr = isRed ? colName[toColIdx] : numName[toColIdx];
+  } else {
+    destStr = isRed ? colName[absDy] : numName[absDy];
+  }
 
-    if (hasSamePieceInCol) {
-        return `${fromStr}${pieceChar}${dirStr}${destStr}`;
-    }
-    return `${pieceChar}${fromStr}${dirStr}${destStr}`;
+  if (hasSamePieceInCol) {
+    return `${fromStr}${pieceChar}${dirStr}${destStr}`;
+  }
+  return `${pieceChar}${fromStr}${dirStr}${destStr}`;
 };
 
-// ================= API: AI 军师锦囊 (获取 Top N 走法推荐) =================
-export const getTopMoves = (board: BoardState, turn: Color, limit: number = 3): { move: Move, score: number, desc: string, notation: string }[] => {
-    const tempBoard = board.map(row => row.map(p => p ? {...p} : null));
-    const candidates: { move: Move, score: number, desc: string, notation: string }[] = [];
-    
-    // 1. 优先开局库推荐
-    const bookSuggestions = getBookSuggestions(board, turn);
-    for (const bookEntry of bookSuggestions) {
-        const move: Move = { 
-            from: { x: bookEntry.move.from[0], y: bookEntry.move.from[1] }, 
-            to: { x: bookEntry.move.to[0], y: bookEntry.move.to[1] } 
-        };
-        const notation = getMoveName(board, move);
-        candidates.push({ 
-            move, 
-            score: 99999,
-            desc: `【大师开局】${bookEntry.desc} (${bookEntry.name})`, 
-            notation 
-        });
+// ================= API: 评估 Top N 走法 (供云端 Gemini 精筛与军师锦囊使用) =================
+export const getEvaluatedTopMoves = (
+  board: BoardState,
+  turn: Color,
+  limit: number = 5,
+  timeLimitMs: number = 420
+): { move: Move; score: number; desc: string; notation: string }[] => {
+  const candidates: { move: Move; score: number; desc: string; notation: string }[] = [];
+
+  // 1. 优先查大师开局库
+  const bookSuggestions = getBookSuggestions(board, turn);
+  for (const bookEntry of bookSuggestions) {
+    const move: Move = {
+      from: { x: bookEntry.move.from[0], y: bookEntry.move.from[1] },
+      to: { x: bookEntry.move.to[0], y: bookEntry.move.to[1] },
+    };
+    const fp = board[move.from.y]?.[move.from.x];
+    if (fp && fp.color === turn) {
+      candidates.push({
+        move,
+        score: 90000 + bookEntry.score,
+        desc: `【大师开局】${bookEntry.desc} (${bookEntry.name})`,
+        notation: getMoveName(board, move),
+      });
     }
+  }
 
-    // 2. 深度搜索推演补充
-    if (candidates.length < limit) {
-        const moves = getAllLegalMoves(tempBoard, turn);
-        if (moves.length > 0) {
-            const rootHash = computeHash(tempBoard, turn);
-            const searchCount = Math.min(moves.length, 14);
-            for (let i = 0; i < searchCount; i++) {
-                const { move } = moves[i];
-                const isBookMove = candidates.some(c => c.move.from.x === move.from.x && c.move.from.y === move.from.y && c.move.to.x === move.to.x && c.move.to.y === move.to.y);
-                if (isBookMove) continue;
-
-                const fromP = tempBoard[move.from.y][move.from.x];
-                const toP = tempBoard[move.to.y][move.to.x];
-                if (!fromP) continue;
-
-                tempBoard[move.to.y][move.to.x] = fromP;
-                tempBoard[move.from.y][move.from.x] = null;
-                
-                const nextTurn = turn === Color.RED ? Color.BLACK : Color.RED;
-                const nextHash = updateHash(rootHash, move.from, move.to, fromP, toP);
-                const score = -alphaBeta(tempBoard, SUGGESTION_DEPTH - 1, -INFINITY, INFINITY, nextTurn, nextHash, 1, true, move);
-                
-                tempBoard[move.from.y][move.from.x] = fromP;
-                tempBoard[move.to.y][move.to.x] = toP;
-                
-                const notation = getMoveName(board, move);
-                const desc = analyzeTactic(board, move, score);
-                candidates.push({ move, score, desc, notation });
-            }
-        }
+  // 2. 深度引擎评估补充
+  const res = runRootSearch(board, turn, SUGGESTION_DEPTH, timeLimitMs);
+  for (const rm of res.sortedMoves) {
+    if (rm.score <= -INFINITY_SCORE / 2) continue;
+    const dup = candidates.some(
+      c =>
+        c.move.from.x === rm.move.from.x &&
+        c.move.from.y === rm.move.from.y &&
+        c.move.to.x === rm.move.to.x &&
+        c.move.to.y === rm.move.to.y
+    );
+    if (!dup) {
+      candidates.push({
+        move: rm.move,
+        score: rm.score,
+        desc: analyzeTactic(board, rm.move, rm.score),
+        notation: getMoveName(board, rm.move),
+      });
     }
-    
-    return candidates.sort((a, b) => b.score - a.score).slice(0, limit);
+    if (candidates.length >= Math.max(limit, 8)) break;
+  }
+
+  return candidates.sort((a, b) => b.score - a.score).slice(0, limit);
 };
 
-// ================= API: PVE 最佳着法 (特级大师迭代加深与动态抱负窗口搜索) =================
+export const getTopMoves = (
+  board: BoardState,
+  turn: Color,
+  limit: number = 3
+): { move: Move; score: number; desc: string; notation: string }[] => {
+  return getEvaluatedTopMoves(board, turn, limit, 450);
+};
+
+// ================= API: PVE 同步最佳着法 (含详尽统计与开局库验证) =================
+export const searchBestMoveWithStats = (
+  board: BoardState,
+  turn: Color,
+  difficulty: AIDifficulty = 'master',
+  recentFens: string[] = []
+): { move: Move | null; score: number; depth: number; nodes: number; fromBook: boolean } => {
+  // 1. 查阅大师开局库（并做合法性双重兜底检验）
+  if (difficulty !== 'beginner' || Math.random() < 0.45) {
+    const bookMove = getBookMove(board, turn);
+    if (bookMove) {
+      const m: Move = {
+        from: { x: bookMove.move.from[0], y: bookMove.move.from[1] },
+        to: { x: bookMove.move.to[0], y: bookMove.move.to[1] },
+      };
+      const fp = board[m.from.y]?.[m.from.x];
+      if (fp && fp.color === turn) {
+        const dests = getValidMoves(board, m.from);
+        const isLegal =
+          dests.some(d => d.x === m.to.x && d.y === m.to.y) && !willBeChecked(board, m, turn);
+        if (isLegal) {
+          return { move: m, score: bookMove.score, depth: 0, nodes: 1, fromBook: true };
+        }
+      }
+    }
+  }
+
+  const maxDepth = DEPTH_MAP[difficulty] || 8;
+  const timeLimitMs =
+    difficulty === 'grandmaster'
+      ? 2600
+      : difficulty === 'master'
+        ? 1500
+        : difficulty === 'intermediate'
+          ? 650
+          : 220;
+
+  const result = runRootSearch(board, turn, maxDepth, timeLimitMs, recentFens);
+
+  // 菜鸟模式：允许偶尔从前三名着法中选择（但仍排除明显送将死着法）
+  if (difficulty === 'beginner' && result.sortedMoves.length > 2 && Math.random() < 0.28) {
+    const nonBlunderCount = Math.min(3, result.sortedMoves.length);
+    const chosen = result.sortedMoves[Math.floor(Math.random() * nonBlunderCount)];
+    if (chosen.score > -MATE_THRESHOLD) {
+      return {
+        move: chosen.move,
+        score: chosen.score,
+        depth: result.depthReached,
+        nodes: result.nodes,
+        fromBook: false,
+      };
+    }
+  }
+
+  return {
+    move: result.bestMove,
+    score: result.bestScore,
+    depth: result.depthReached,
+    nodes: result.nodes,
+    fromBook: false,
+  };
+};
+
 export const searchBestMove = (
-    board: BoardState,
-    turn: Color,
-    difficulty: AIDifficulty = 'master',
-    recentFens: string[] = []
+  board: BoardState,
+  turn: Color,
+  difficulty: AIDifficulty = 'master',
+  recentFens: string[] = []
 ): Move | null => {
-    // 1. 查阅大师开局库 (菜鸟模式小概率查，中高难度必查)
-    if (difficulty !== 'beginner' || Math.random() < 0.4) {
-        const bookMove = getBookMove(board, turn);
-        if (bookMove) {
-            return { 
-                from: { x: bookMove.move.from[0], y: bookMove.move.from[1] }, 
-                to: { x: bookMove.move.to[0], y: bookMove.move.to[1] } 
-            };
-        }
-    }
-
-    cleanTT();
-    resetSearchTables();
-    
-    const maxDepth = DEPTH_MAP[difficulty] || 6;
-    const tempBoard = board.map(row => row.map(p => p ? {...p} : null));
-    let overallBestMove: Move | null = null;
-    let overallBestScore = -INFINITY;
-
-    const rootMoves = getAllLegalMoves(tempBoard, turn);
-    if (rootMoves.length === 0) return null;
-
-    // 菜鸟模式：在候选走法中加入亲民随机性
-    if (difficulty === 'beginner' && rootMoves.length > 2 && Math.random() < 0.35) {
-        const randomIdx = Math.floor(Math.random() * Math.min(3, rootMoves.length));
-        return rootMoves[randomIdx].move;
-    }
-
-    // 统计历史局面出现频次，用于避免无意义的重复长打
-    const fenCounts = new Map<string, number>();
-    for (const f of recentFens) {
-        fenCounts.set(f, (fenCounts.get(f) || 0) + 1);
-    }
-
-    // 迭代加深搜索 (Iterative Deepening Search with Time Budget)
-    const startTime = Date.now();
-    const timeLimitMs = difficulty === 'grandmaster' ? 2800 
-                      : (difficulty === 'master' ? 1600 
-                      : (difficulty === 'intermediate' ? 700 : 300));
-
-    const rootHash = computeHash(tempBoard, turn);
-
-    for (let depth = 2; depth <= maxDepth; depth++) {
-        let currentBestScore = -INFINITY;
-        let currentBestMove: Move | null = null;
-
-        // 抱负窗口 (Aspiration Windows): 利用浅层估值缩小搜索窗口以倍增修剪效率
-        let alpha = -INFINITY;
-        let beta = INFINITY;
-        if (depth >= 4 && overallBestScore > -MATE_SCORE + 1000 && overallBestScore < MATE_SCORE - 1000) {
-            alpha = overallBestScore - 55;
-            beta = overallBestScore + 55;
-        }
-
-        const ttEntry = TT.get(rootHash);
-        const sortedMoves = getAllLegalMoves(tempBoard, turn, overallBestMove || ttEntry?.bestMove, undefined, 0);
-
-        let searchSuccess = false;
-        let retryCount = 0;
-
-        while (!searchSuccess && retryCount < 2) {
-            const initialAlpha = alpha;
-            const initialBeta = beta;
-            currentBestScore = -INFINITY;
-            currentBestMove = null;
-
-            for (let i = 0; i < sortedMoves.length; i++) {
-                const { move } = sortedMoves[i];
-                // 超时检查
-                if (Date.now() - startTime > timeLimitMs && overallBestMove !== null) {
-                    return overallBestMove;
-                }
-
-                const fromP = tempBoard[move.from.y][move.from.x];
-                const toP = tempBoard[move.to.y][move.to.x];
-                if (!fromP) continue;
-
-                tempBoard[move.to.y][move.to.x] = fromP;
-                tempBoard[move.from.y][move.from.x] = null;
-
-                const nextTurn = turn === Color.RED ? Color.BLACK : Color.RED;
-                const nextHash = updateHash(rootHash, move.from, move.to, fromP, toP);
-                let val: number;
-
-                if (i === 0) {
-                    val = -alphaBeta(tempBoard, depth - 1, -beta, -alpha, nextTurn, nextHash, 1, true, move);
-                } else {
-                    val = -alphaBeta(tempBoard, depth - 1, -alpha - 1, -alpha, nextTurn, nextHash, 1, true, move);
-                    if (val > alpha && val < beta) {
-                        val = -alphaBeta(tempBoard, depth - 1, -beta, -alpha, nextTurn, nextHash, 1, true, move);
-                    }
-                }
-
-                // 重复局面回避惩罚：若局面占优或均势，避免陷入重复循环
-                if (fenCounts.size > 0 && val > -80 && val < MATE_SCORE - 500) {
-                    const nextFen = boardToFen(tempBoard, nextTurn);
-                    const count = fenCounts.get(nextFen) || 0;
-                    if (count >= 1) {
-                        val -= count * 120;
-                    }
-                }
-
-                tempBoard[move.from.y][move.from.x] = fromP;
-                tempBoard[move.to.y][move.to.x] = toP;
-
-                if (val > currentBestScore) {
-                    currentBestScore = val;
-                    currentBestMove = move;
-                }
-                if (val > alpha) alpha = val;
-            }
-
-            // 检查抱负窗口是否失败 (对比初始窗口上下界)
-            if (currentBestScore <= initialAlpha && initialAlpha !== -INFINITY) {
-                alpha = -INFINITY;
-                beta = initialBeta;
-                retryCount++;
-            } else if (currentBestScore >= initialBeta && initialBeta !== INFINITY) {
-                alpha = initialAlpha;
-                beta = INFINITY;
-                retryCount++;
-            } else {
-                searchSuccess = true;
-            }
-        }
-
-        if (currentBestMove) {
-            overallBestMove = currentBestMove;
-            overallBestScore = currentBestScore;
-        }
-
-        // 如果已经找到必胜将死或已过时限，直接退出
-        if (currentBestScore >= MATE_SCORE - 100 || Date.now() - startTime > timeLimitMs) {
-            break;
-        }
-    }
-
-    return overallBestMove || rootMoves[0].move;
+  return searchBestMoveWithStats(board, turn, difficulty, recentFens).move;
 };
 
-// ================= API: 后台思考预热 TT =================
+// ================= API: 异步不卡顿后台搜索 (Web Worker 优先，无 Worker 环境安全回退) =================
+let engineWorker: Worker | null = null;
+let workerJobId = 0;
+
+const getOrCreateWorker = (): Worker | null => {
+  if (typeof window === 'undefined' || typeof Worker === 'undefined') {
+    return null;
+  }
+  if (!engineWorker) {
+    try {
+      engineWorker = new Worker(new URL('./engineWorker.ts', import.meta.url), { type: 'module' });
+    } catch {
+      engineWorker = null;
+    }
+  }
+  return engineWorker;
+};
+
+export const searchBestMoveAsync = (
+  board: BoardState,
+  turn: Color,
+  difficulty: AIDifficulty = 'master',
+  recentFens: string[] = []
+): Promise<Move | null> => {
+  const worker = getOrCreateWorker();
+  if (!worker) {
+    return Promise.resolve(searchBestMove(board, turn, difficulty, recentFens));
+  }
+
+  const id = ++workerJobId;
+  return new Promise((resolve) => {
+    const onMessage = (e: MessageEvent) => {
+      if (e.data && e.data.id === id) {
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+        resolve(e.data.move ?? null);
+      }
+    };
+    const onError = () => {
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      resolve(searchBestMove(board, turn, difficulty, recentFens));
+    };
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    worker.postMessage({
+      type: 'search',
+      id,
+      board,
+      turn,
+      difficulty,
+      recentFens,
+    });
+  });
+};
+
+export const getTopMovesAsync = (
+  board: BoardState,
+  turn: Color,
+  limit: number = 3
+): Promise<{ move: Move; score: number; desc: string; notation: string }[]> => {
+  const worker = getOrCreateWorker();
+  if (!worker) {
+    return Promise.resolve(getTopMoves(board, turn, limit));
+  }
+
+  const id = ++workerJobId;
+  return new Promise((resolve) => {
+    const onMessage = (e: MessageEvent) => {
+      if (e.data && e.data.id === id) {
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+        resolve(e.data.topMoves ?? []);
+      }
+    };
+    const onError = () => {
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      resolve(getTopMoves(board, turn, limit));
+    };
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    worker.postMessage({
+      type: 'topMoves',
+      id,
+      board,
+      turn,
+      limit,
+    });
+  });
+};
+
+// ================= API: 后台预热 TT =================
 export const ponder = async (board: BoardState, turn: Color) => {
-    const tempBoard = board.map(row => row.map(p => p ? {...p} : null));
-    const hash = computeHash(tempBoard, turn);
-    alphaBeta(tempBoard, 3, -INFINITY, INFINITY, turn, hash);
+  const pos = boardToFastPos(board, turn);
+  const side = turn === Color.RED ? SIDE_RED : SIDE_BLACK;
+  const ctx: SearchContext = {
+    startTime: Date.now(),
+    timeLimitMs: 180,
+    nodes: 0,
+    aborted: false,
+    maxSearchPly: 8,
+  };
+  alphaBetaFast(pos, 4, -INFINITY_SCORE, INFINITY_SCORE, side, 0, isKingInCheckFast(pos, side), true, 0, ctx);
 };
+
+// Keep unused computeFenHash available for optional external repetition diagnostics
+export { computeFenHash };

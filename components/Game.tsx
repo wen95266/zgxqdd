@@ -12,7 +12,7 @@ import {
   fenToBoard
 } from '../utils/gameLogic';
 import { getAiMove } from '../services/geminiService';
-import { getTopMoves, getMoveName, AIDifficulty } from '../utils/engine';
+import { getTopMovesAsync, getMoveName, AIDifficulty } from '../utils/engine';
 import { getBookSuggestions } from '../utils/openingBook';
 import { soundManager } from '../utils/sound';
 import { recordMatchOutcome } from '../utils/userStorage';
@@ -640,11 +640,14 @@ export const Game: React.FC<Props> = ({
     if ((mode === 'pve' && turn !== playerColor) || winner) return;
     setIsCalculatingAdvisor(true);
     setIsAdvisorOpen(true);
-    setTimeout(() => {
-      const suggestions = getTopMoves(board, activeHumanColor, 3);
-      setAdvisorMoves(suggestions);
-      setIsCalculatingAdvisor(false);
-    }, 120);
+    setTimeout(async () => {
+      try {
+        const suggestions = await getTopMovesAsync(board, activeHumanColor, 3);
+        setAdvisorMoves(suggestions);
+      } finally {
+        setIsCalculatingAdvisor(false);
+      }
+    }, 50);
   };
 
   const handleApplyAdvisorMove = (m: Move) => {
@@ -659,7 +662,7 @@ export const Game: React.FC<Props> = ({
       let cancelled = false;
       const makeAiMove = async () => {
         setIsAiThinking(true);
-        await new Promise(resolve => setTimeout(resolve, 420));
+        await new Promise(resolve => setTimeout(resolve, 220));
         if (cancelled) return;
 
         try {
